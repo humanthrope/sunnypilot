@@ -11,16 +11,21 @@ bundle it offers is a tinygrad pkl for a GPU the Jetson does not have.
 """
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
+from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 
 # none of these are CLEAR_ON_MANAGER_START: readiness must survive a reboot or
 # every ignition rebuilds a 160 s engine
 P_ENABLED = "JetlinkEnabled"        # user toggle; only True enables
+P_READY = "JetlinkEngineReady"      # sha256 of the model the Jetson has built
 P_ENDPOINT = "JetlinkEndpoint"      # optional "host:port" to use TCP instead of USB
+
+UNCHUNKED_SUFFIX = ".jetlink-unchunked"
 
 
 def _get(key: str, default=None):
@@ -159,3 +164,136 @@ def enabled() -> bool:
 def gadget_alert() -> str | None:
   """The gadget failure worth an alert: only for someone who asked for the link."""
   return gadget_error() if enabled() else None
+
+
+# -- the model ------------------------------------------------------------
+
+def active_bundle():
+  from openpilot.sunnypilot.models.helpers import get_selected_bundle
+  return get_selected_bundle(Params(), "chestnut")
+
+
+def _artifact_names(bundle) -> list[str]:
+  out = []
+  for model in getattr(bundle, 'models', []) or []:
+    artifact = getattr(model, 'artifact', None)
+    name = getattr(artifact, 'fileName', None) if artifact else None
+    if name and name.endswith('.onnx'):
+      out.append(name)
+  return out
+
+
+def active_model_path() -> Path | None:
+  """Path to the selected large model's ONNX.
+
+  No bundle selected is the normal case: no model-manager bundle ships an
+  ONNX, so a Jetson runs the model from models.json. None means no large
+  model here yet and the caller stays on the small model.
+  """
+  bundle = active_bundle()
+  root = Path(Paths.model_root())
+  for name in _artifact_names(bundle) if bundle is not None else []:
+    plain = root / name
+    if plain.is_file() and plain.stat().st_size > 1_000_000:
+      return plain
+  return shipped_model_path()
+
+
+BIG_MODEL_NAME = 'big_driving_supercombo.onnx'
+MODEL_INDEX = Path(__file__).with_name('models.json')
+P_MODEL = "JetlinkModel"          # name of the chosen entry in models.json
+
+
+def repo_root() -> Path:
+  return Path(__file__).resolve().parents[4]
+
+
+def big_model_pointer() -> Path:
+  from openpilot.selfdrive.modeld.helpers import MODELS_DIR
+  return MODELS_DIR / BIG_MODEL_NAME
+
+
+def model_index() -> list[dict]:
+  """The large models a Jetson can run.
+
+  Hand-maintained: openpilot overwrites one file, so older models exist only
+  as git-lfs objects no manifest lists. See models.json.
+  """
+  try:
+    with open(MODEL_INDEX) as f:
+      return json.load(f).get('models', [])
+  except Exception:
+    cloudlog.exception("jetlink: could not read the model index")
+    return []
+
+
+def selected_model() -> dict | None:
+  """The entry the user picked, or the default.
+
+  An unknown name falls back: the index can shrink under a param that outlived it.
+  """
+  models = model_index()
+  if not models:
+    return None
+  wanted = _get(P_MODEL)
+  if wanted:
+    for m in models:
+      if m.get('name') == wanted:
+        return m
+    cloudlog.warning("jetlink: no model called %r in the index, using the default", wanted)
+  return next((m for m in models if m.get('default')), models[0])
+
+
+def shipped_model_path() -> Path | None:
+  """The chosen large model, if it has been fetched.
+
+  Keyed on the index entry, not the in-tree pointer, which moves with upstream
+  syncs. Size is the cheap check that the file is the one we mean.
+  """
+  model = selected_model()
+  if model is None:
+    return None
+  path = Path(Paths.model_root()) / model_file_name(model)
+  if path.is_file() and path.stat().st_size == model['size']:
+    return path
+  return None
+
+
+def cleanup_unchunked(keep: Path | None = None) -> None:
+  # model downloads are no longer chunked (#38941); this only clears reassembled copies left from before
+  root = Path(Paths.model_root())
+  for p in root.glob(f'*{UNCHUNKED_SUFFIX}'):
+    if keep is None or p != keep:
+      p.unlink(missing_ok=True)
+
+
+def model_file_name(model: dict) -> str:
+  """One file per model, so switching back does not re-download."""
+  return f"{model['oid'][:16]}.onnx"
+
+
+def fetch_shipped_model(progress=None, should_stop=None) -> Path | None:
+  """Download the chosen large model if it is not here yet. None when nothing is chosen."""
+  from openpilot.sunnypilot.accelerators.jetlink import lfs
+  model = selected_model()
+  if model is None:
+    return None
+  dest = Path(Paths.model_root()) / model_file_name(model)
+  return lfs.fetch_oid(model['oid'], model['size'], dest, repo_root(),
+                       progress=progress, should_stop=should_stop)
+
+
+# -- readiness ------------------------------------------------------------
+
+def engine_ready_for(sha256: str | None) -> bool:
+  if not sha256:
+    return False
+  return (_get(P_READY) or '') == sha256
+
+
+def set_engine_ready(sha256: str | None) -> None:
+  params = Params()
+  if sha256:
+    params.put(P_READY, sha256)
+  else:
+    params.remove(P_READY)

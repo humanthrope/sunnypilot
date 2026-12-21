@@ -70,5 +70,162 @@ class TestGadgetAlert(unittest.TestCase):
     assert self.alert_with(True, None) is None
 
 
+class TestUnchunkedSuffix(unittest.TestCase):
+  def test_suffix_is_distinct_from_openpilots(self):
+    """openpilot's own '.unchunked' files are deleted by an atexit handler.
+    Ours must not collide with that or a provision loses its model mid-upload."""
+    assert helpers.UNCHUNKED_SUFFIX != '.unchunked'
+    assert not helpers.UNCHUNKED_SUFFIX.endswith('.unchunked')
+
+
+class TestActiveModelPath(unittest.TestCase):
+  def setUp(self):
+    self.root = tempfile.mkdtemp()
+    patcher = mock.patch('openpilot.sunnypilot.accelerators.jetlink.helpers.Paths')
+    self.addCleanup(patcher.stop)
+    patcher.start().model_root.return_value = self.root
+
+  def bundle_with(self, *file_names):
+    models = []
+    for name in file_names:
+      artifact = mock.Mock()
+      artifact.fileName = name
+      models.append(mock.Mock(artifact=artifact))
+    return mock.Mock(models=models)
+
+  def test_no_bundle_falls_through_to_the_pinned_model(self):
+    # no chestnut bundle ships an ONNX, so what runs is the model openpilot
+    # pins; None here would leave a provisioned device on the small model
+    pinned = Path(self.root) / helpers.BIG_MODEL_NAME
+    with mock.patch.object(helpers, 'active_bundle', return_value=None), \
+         mock.patch.object(helpers, 'shipped_model_path', return_value=pinned):
+      assert helpers.active_model_path() == pinned
+
+  def test_no_bundle_and_nothing_pinned_is_no_path(self):
+    with mock.patch.object(helpers, 'active_bundle', return_value=None), \
+         mock.patch.object(helpers, 'shipped_model_path', return_value=None):
+      assert helpers.active_model_path() is None
+
+  def test_finds_a_plain_onnx(self):
+    onnx = Path(self.root) / 'big.onnx'
+    onnx.write_bytes(b'\0' * 2_000_000)
+    with mock.patch.object(helpers, 'active_bundle', return_value=self.bundle_with('big.onnx')):
+      assert helpers.active_model_path() == onnx
+
+  def test_ignores_a_truncated_download(self):
+    (Path(self.root) / 'big.onnx').write_bytes(b'\0' * 16)
+    with mock.patch.object(helpers, 'active_bundle', return_value=self.bundle_with('big.onnx')), \
+         mock.patch('openpilot.selfdrive.modeld.helpers.MODELS_DIR', Path(self.root)):
+      assert helpers.active_model_path() is None
+
+  def test_ignores_non_onnx_artifacts(self):
+    (Path(self.root) / 'small.pkl').write_bytes(b'\0' * 2_000_000)
+    with mock.patch.object(helpers, 'active_bundle', return_value=self.bundle_with('small.pkl')), \
+         mock.patch('openpilot.selfdrive.modeld.helpers.MODELS_DIR', Path(self.root)):
+      assert helpers.active_model_path() is None
+
+  def test_cleanup_keeps_the_one_in_use(self):
+    keep = Path(self.root) / f'a.onnx{helpers.UNCHUNKED_SUFFIX}'
+    drop = Path(self.root) / f'b.onnx{helpers.UNCHUNKED_SUFFIX}'
+    keep.write_bytes(b'k')
+    drop.write_bytes(b'd')
+    helpers.cleanup_unchunked(keep=keep)
+    assert keep.is_file()
+    assert not drop.exists()
+
+
 if __name__ == '__main__':
   unittest.main()
+
+
+class TestModelIndex(unittest.TestCase):
+  """comma overwrites one ONNX file, so every earlier big model exists only as a
+  git-lfs object no manifest lists. The index is how we keep hold of them."""
+
+  def test_the_shipped_index_parses(self):
+    models = helpers.model_index()
+    assert models, "no models in models.json"
+
+  def test_every_entry_is_complete(self):
+    for m in helpers.model_index():
+      for field in ('name', 'oid', 'size', 'commit', 'date'):
+        assert m.get(field), f"{m.get('name')!r} is missing {field}"
+      assert len(m['oid']) == 64, f"{m['name']}: oid is not a sha256"
+      assert m['size'] > 1_000_000, f"{m['name']}: implausible size"
+
+  def test_names_and_oids_are_unique(self):
+    models = helpers.model_index()
+    assert len({m['name'] for m in models}) == len(models)
+    assert len({m['oid'] for m in models}) == len(models)
+
+  def test_exactly_one_default(self):
+    # Two defaults, or none, and selected_model() silently picks by list order.
+    assert sum(1 for m in helpers.model_index() if m.get('default')) == 1
+
+  def test_file_names_do_not_collide(self):
+    names = [helpers.model_file_name(m) for m in helpers.model_index()]
+    assert len(set(names)) == len(names)
+
+
+class TestSelectedModel(unittest.TestCase):
+  INDEX = [
+    {'name': 'Alpha', 'oid': 'a' * 64, 'size': 10, 'commit': 'c1', 'date': 'd'},
+    {'name': 'Beta', 'oid': 'b' * 64, 'size': 20, 'commit': 'c2', 'date': 'd', 'default': True},
+  ]
+
+  def select_with(self, param):
+    with mock.patch.object(helpers, 'model_index', return_value=self.INDEX), \
+         mock.patch.object(helpers, '_get', return_value=param):
+      return helpers.selected_model()
+
+  def test_unset_takes_the_default(self):
+    assert self.select_with(None)['name'] == 'Beta'
+
+  def test_a_name_selects_it(self):
+    assert self.select_with('Alpha')['name'] == 'Alpha'
+
+  def test_an_unknown_name_falls_back(self):
+    # The index can shrink under a param that outlived it; leaving the device
+    # with no model at all would be worse than quietly using the default.
+    assert self.select_with('Gone')['name'] == 'Beta'
+
+  def test_an_empty_index_is_no_model(self):
+    with mock.patch.object(helpers, 'model_index', return_value=[]):
+      assert helpers.selected_model() is None
+
+
+class TestShippedModelPath(unittest.TestCase):
+  """A file counts only when it is the model we mean, at the size we expect.
+  Models live one file per oid so switching back does not re-download."""
+
+  MODEL = {'name': 'Alpha', 'oid': 'a' * 64, 'size': 4096, 'commit': 'c', 'date': 'd'}
+
+  def setUp(self):
+    self.root = tempfile.mkdtemp()
+    paths = mock.patch('openpilot.sunnypilot.accelerators.jetlink.helpers.Paths')
+    self.addCleanup(paths.stop)
+    paths.start().model_root.return_value = self.root
+    chosen = mock.patch.object(helpers, 'selected_model', return_value=self.MODEL)
+    self.addCleanup(chosen.stop)
+    chosen.start()
+
+  def fetched(self, size: int) -> Path:
+    path = Path(self.root) / helpers.model_file_name(self.MODEL)
+    path.write_bytes(b'\0' * size)
+    return path
+
+  def test_nothing_fetched_yet(self):
+    assert helpers.shipped_model_path() is None
+
+  def test_the_chosen_model_is_accepted(self):
+    fetched = self.fetched(4096)
+    assert helpers.shipped_model_path() == fetched
+
+  def test_a_truncated_download_is_rejected(self):
+    # Half a model is exactly what must not reach TensorRT.
+    self.fetched(2048)
+    assert helpers.shipped_model_path() is None
+
+  def test_no_model_chosen_is_no_path(self):
+    with mock.patch.object(helpers, 'selected_model', return_value=None):
+      assert helpers.shipped_model_path() is None
