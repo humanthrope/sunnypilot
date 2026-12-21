@@ -5,6 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -192,6 +193,27 @@ class TestSelectedModel(unittest.TestCase):
   def test_an_empty_index_is_no_model(self):
     with mock.patch.object(helpers, 'model_index', return_value=[]):
       assert helpers.selected_model() is None
+
+
+class TestSelectedModelReadiness(unittest.TestCase):
+  def test_old_cached_engine_is_not_the_new_selection(self):
+    from types import SimpleNamespace
+    from openpilot.sunnypilot.accelerators.jetlink import backend
+
+    # jetlink.client is in jetlink_repo, which only the device links in as a package
+    stubs = {'jetlink': SimpleNamespace(), 'jetlink.client': SimpleNamespace(EngineMissing=type('EngineMissing', (Exception,), {}))}
+    with mock.patch.dict(sys.modules, stubs), \
+         mock.patch.object(helpers, 'enabled', return_value=True), \
+         mock.patch.object(helpers, 'engine_ready_for', return_value=True), \
+         mock.patch.object(backend.spec_cache, 'load', return_value=SimpleNamespace(sha256='a' * 64)), \
+         mock.patch.object(helpers, 'selected_model', return_value={'oid': 'b' * 64}) as selected:
+      self.assertFalse(backend.ready())
+      client = mock.Mock()
+      with self.assertRaisesRegex(RuntimeError, 'not been provisioned'):
+        backend._open_link(client)
+      client.close.assert_called_once()
+      selected.return_value = {'oid': 'a' * 64}
+      self.assertTrue(backend.ready())
 
 
 class TestShippedModelPath(unittest.TestCase):

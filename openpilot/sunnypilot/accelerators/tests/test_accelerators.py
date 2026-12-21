@@ -11,6 +11,7 @@ module, so what is pinned here is selection: what a device with the feature
 off, on but not provisioned, and ready gets told, and that a missing package
 or a backend that hangs costs the large model and nothing else. No hardware.
 """
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -82,6 +83,34 @@ class SelectionTest(unittest.TestCase):
       self.assertTrue(accelerators.uses_stock_runner())
     self.configure(enabled=None, model='m')
     with mock.patch.object(helpers, 'link_configured', return_value=True):
+      self.assertFalse(accelerators.uses_stock_runner())
+
+
+class MissingPackageTest(unittest.TestCase):
+  """The jetlink client package can be absent; nothing may raise for it."""
+
+  def hide_package(self):
+    p = mock.patch.dict(sys.modules, {'jetlink': None, 'jetlink.client': None})
+    p.start()
+    self.addCleanup(p.stop)
+    backend._missing_reported = False
+
+  def test_prepare_answers_false(self):
+    self.hide_package()
+    with mock.patch.object(backend.cloudlog, 'warning') as warn:
+      self.assertFalse(accelerators.prepare())
+      self.assertFalse(accelerators.prepare())
+    # Once, not per poll.
+    self.assertEqual(warn.call_count, 1)
+
+  def test_make_model_state_answers_none(self):
+    self.hide_package()
+    self.assertIsNone(accelerators.make_model_state(1928, 1208, object()))
+
+  def test_the_cheap_questions_still_import_and_answer(self):
+    self.hide_package()
+    with mock.patch.object(helpers, '_get', return_value=None):
+      self.assertFalse(accelerators.ready())
       self.assertFalse(accelerators.uses_stock_runner())
 
 

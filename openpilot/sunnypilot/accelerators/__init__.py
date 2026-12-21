@@ -42,6 +42,21 @@ def unavailable_reason() -> str | None:
   return backend.unavailable_reason()
 
 
+def prepare() -> bool:
+  """Process-wide setup modeld must do before going realtime, and a last veto. modeld only."""
+  return backend.prepare()
+
+
+def make_model_state(cam_w: int, cam_h: int, small=None):
+  """The joining ModelState: the small model driving now, the Jetson swapped in later."""
+  return backend.make_model_state(cam_w, cam_h, small)
+
+
+def make_status_publisher(pm, model):
+  """modeld's after_enqueue callback. Publishes nothing; logs telemetry at 1 Hz."""
+  return backend.make_status_publisher(pm, model)
+
+
 def uses_stock_runner() -> bool:
   """Should manager run stock modeld regardless of the stored bundle?
 
