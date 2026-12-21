@@ -29,6 +29,7 @@ import json
 import os
 import signal
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -37,7 +38,7 @@ from openpilot.common.swaglog import cloudlog
 
 from openpilot.sunnypilot import accelerators
 from openpilot.common.params import Params
-from openpilot.sunnypilot.accelerators.jetlink import helpers, spec_cache
+from openpilot.sunnypilot.accelerators.jetlink import helpers, spec_cache, warp_cache
 
 POLL_HZ = 2.0
 RETRY_BACKOFF = 30.0       # after a failed provision
@@ -164,6 +165,8 @@ class Jetlinkd:
     self.was_attached = False
     self.fetch_failed = False
     self.verified = False   # the server has confirmed the ready param this attach
+    self.warp_built = False  # tried the comma-side warp this run
+    self.warp_thread: threading.Thread | None = None
     self.started = time.monotonic()
     self.dormant = False     # released the gadget on purpose; see go_dormant
     self.vm_tuned = False    # our sysctls are in; restored only on disable
@@ -218,6 +221,34 @@ class Jetlinkd:
       self.fetch_failed = True
       return None
     return path
+
+  def build_warp(self) -> None:
+    """Build a comma-side warp only if one is missing.
+
+    scons builds it before manager starts, so this only covers a prebuilt
+    image made without the target. Independent of provision(): the warp
+    depends on the camera and the small model's input size, not on the
+    Jetson. On a thread because the ~9 s compile cannot poll `stop` and
+    manager SIGKILLs the daemon 5 s after SIGINT, which landed mid-transfer
+    twice in one evening; a killed compile writes through a temporary and
+    leaves nothing behind.
+    """
+    if self.warp_built:
+      return
+    self.warp_built = True
+    geometry = warp_cache.device_geometry()
+    if warp_cache.is_cached(*geometry):
+      return
+    # only past here is there a compile to report; reporting first flashed
+    # "compiling the camera warp" through the UI on every start
+    accelerators.report_progress('warp', 0.0, 'compiling the camera warp')
+
+    def build() -> None:
+      if warp_cache.ensure(*geometry):
+        accelerators.clear_progress()
+
+    self.warp_thread = threading.Thread(target=build, daemon=True, name='jetlink_warp')
+    self.warp_thread.start()
 
   @staticmethod
   def _eta(seconds: float) -> str:
@@ -427,6 +458,10 @@ class Jetlinkd:
       else:
         return
 
+    # before the link and the attach gate: the warp needs neither, and modeld
+    # will not start the large model without it
+    self.build_warp()
+
     if time.monotonic() < self.next_attempt:
       return
     if not self.open_link():
@@ -489,6 +524,8 @@ class Jetlinkd:
       # the sysctls stay: a stop here is the ignition handoff to modeld
       self.close_link()
     helpers.set_dormant(False)
+    if self.warp_thread is not None and self.warp_thread.is_alive():
+      cloudlog.warning("jetlink: stopped with the warp still compiling; it will rebuild next time")
     cloudlog.warning("jetlink: stopped")
 
 
