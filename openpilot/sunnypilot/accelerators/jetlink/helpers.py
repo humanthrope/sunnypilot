@@ -12,6 +12,7 @@ bundle it offers is a tinygrad pkl for a GPU the Jetson does not have.
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -57,6 +58,7 @@ FFS_MOUNT = Path("/dev/ffs-jetlink")
 UDC_PATH = Path("/sys/class/udc")
 # written by scripts/setup_gadget.sh at boot: "ok", or "error: <reason>"
 GADGET_STATUS = Path("/dev/shm/jetlink-gadget")
+CC_ORIENTATION = Path('/sys/class/power_supply/usb/typec_cc_orientation')
 
 
 def gadget_error() -> str | None:
@@ -113,6 +115,37 @@ def link_configured() -> bool:
     return False
 
 
+# jetlinkd's pid while it has released the gadget on purpose so the Jetson can
+# sleep (Jetlinkd.go_dormant). Presence comes from this, not the UDC; a marker
+# whose writer is dead is a leftover from a kill
+DORMANT = Path("/dev/shm/jetlink-dormant")
+
+
+def set_dormant(on: bool) -> None:
+  try:
+    if on:
+      DORMANT.write_text(str(os.getpid()))
+    else:
+      DORMANT.unlink(missing_ok=True)
+  except OSError:
+    cloudlog.exception("jetlink: could not update the dormant marker")
+
+
+def dormant() -> bool:
+  """Has a live jetlinkd released the gadget on purpose?"""
+  try:
+    pid = int(DORMANT.read_text())
+  except (OSError, ValueError):
+    return False
+  try:
+    os.kill(pid, 0)
+  except ProcessLookupError:
+    return False
+  except PermissionError:
+    pass  # alive, just not ours to signal
+  return True
+
+
 # a USB3 link recovery passes through "addressed" for a moment, and presence
 # read at 2 Hz should not blink for it
 PRESENCE_HOLD = 5.0
@@ -128,6 +161,12 @@ def gadget_present() -> bool:
   global _last_configured
   if link_endpoint() is not None:
     return True
+  if dormant():
+    # no enumeration during suspend; the CC line still tells a sleeping host from an unplugged one
+    try:
+      return int(CC_ORIENTATION.read_text()) != 0
+    except (OSError, ValueError):
+      return False
   now = time.monotonic()
   if host_attached():
     _last_configured = now

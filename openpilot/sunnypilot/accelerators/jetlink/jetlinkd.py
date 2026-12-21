@@ -17,6 +17,10 @@ manager stops this with SIGINT at ignition and SIGKILLs it 5 s later, so every
 long wait polls `stop`: a FunctionFS owner killed mid-transfer leaves the
 gadget in a state only a reboot clears. jetlinkd owns the link offroad, modeld
 onroad; on the handover the gadget briefly unbinds and the Jetson re-enumerates.
+
+Once the engine is ready and DORMANT_HOLD has passed the gadget is released so
+a Jetson on an always-on supply can sleep. It is presented again when there is
+work; modeld's bind at ignition is the wake.
 """
 from __future__ import annotations
 
@@ -35,6 +39,11 @@ POLL_HZ = 2.0
 RETRY_BACKOFF = 30.0       # after a failed provision
 RETRY_BACKOFF_MAX = 900.0  # ceiling once the failures keep coming
 RECONNECT_BACKOFF = 5.0    # after the link itself failed
+
+# how long after ignition-off the gadget is released once there is nothing to
+# do. The server sleeps 120 s after the gadget goes; a stop inside the hold
+# rejoins at once, one outside it costs the ~8 s wake
+DORMANT_HOLD = 60.0
 
 
 def _timed_out(e: BaseException) -> bool:
@@ -60,6 +69,8 @@ class Jetlinkd:
     self.was_attached = False
     self.fetch_failed = False
     self.verified = False   # the server has confirmed the ready param this attach
+    self.started = time.monotonic()
+    self.dormant = False     # released the gadget on purpose; see go_dormant
 
   # -- lifecycle ------------------------------------------------------------
 
@@ -224,6 +235,34 @@ class Jetlinkd:
       return None
     return model_path
 
+  # -- the parked car -------------------------------------------------------
+
+  def go_dormant(self) -> None:
+    """Release the gadget so the Jetson can sleep. The marker goes first so
+    present() never blinks. Readiness is kept; the server is asked again on
+    the next attach."""
+    cloudlog.warning("jetlink: nothing left to do, releasing the gadget so the jetson can sleep")
+    helpers.set_dormant(True)
+    self.close_link()
+    self.dormant = True
+    self.was_attached = False
+    self.verified = False
+
+  def wake(self) -> None:
+    """Present the gadget again. If the Jetson is asleep, the bind wakes it."""
+    cloudlog.warning("jetlink: presenting the gadget again")
+    helpers.set_dormant(False)
+    self.dormant = False
+
+  def has_work(self) -> bool:
+    """Is there a reason to wake the Jetson? Only things the link can fix
+    count; the warp is local and build_warp handles it."""
+    spec = spec_cache.load()
+    if spec is None or not helpers.engine_ready_for(spec.sha256):
+      return True
+    selected = helpers.selected_model()
+    return selected is not None and selected.get('oid') != spec.sha256
+
   # -- main loop ------------------------------------------------------------
 
   def backoff(self) -> float:
@@ -241,7 +280,15 @@ class Jetlinkd:
         helpers.set_engine_ready(None)
         self.ready = False
         self.close_link()
+      if self.dormant:
+        self.wake()
       return
+
+    if self.dormant:
+      if self.has_work():
+        self.wake()
+      else:
+        return
 
     if time.monotonic() < self.next_attempt:
       return
@@ -273,6 +320,8 @@ class Jetlinkd:
       self.ready = self.provision()
       self.failures = 0
       self.next_provision = 0.0
+      if self.ready and time.monotonic() - self.started >= DORMANT_HOLD:
+        self.go_dormant()
     except Exception as e:
       cloudlog.exception("jetlink: provisioning failed")
       accelerators.report_progress('failed', 1.0, 'see the log')
@@ -299,6 +348,7 @@ class Jetlinkd:
           self.next_attempt = time.monotonic() + RECONNECT_BACKOFF
     finally:
       self.close_link()
+    helpers.set_dormant(False)
     cloudlog.warning("jetlink: stopped")
 
 

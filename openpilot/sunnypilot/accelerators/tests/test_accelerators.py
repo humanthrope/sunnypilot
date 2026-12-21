@@ -28,6 +28,7 @@ class SelectionTest(unittest.TestCase):
     for p in (mock.patch.object(helpers, '_get', side_effect=lambda k, d=None: params.get(k, d)),
               mock.patch.object(helpers, 'gadget_error', return_value=gadget_error),
               mock.patch.object(helpers, 'host_attached', return_value=False),
+              mock.patch.object(helpers, 'dormant', return_value=False),
               mock.patch.object(helpers, 'selected_model',
                                 return_value={'name': model, 'oid': 'a' * 64} if model else None),
               mock.patch.object(backend.spec_cache, 'load',
@@ -84,6 +85,12 @@ class SelectionTest(unittest.TestCase):
     self.configure(enabled=None, model='m')
     with mock.patch.object(helpers, 'link_configured', return_value=True):
       self.assertFalse(accelerators.uses_stock_runner())
+
+  def test_present_is_usb_independent_while_dormant(self):
+    self.configure(enabled=True, model='m')
+    with mock.patch.object(helpers, 'dormant', return_value=True), \
+         mock.patch.object(helpers, 'CC_ORIENTATION', mock.Mock(read_text=lambda: '1')):
+      self.assertTrue(accelerators.present())
 
 
 class MissingPackageTest(unittest.TestCase):
