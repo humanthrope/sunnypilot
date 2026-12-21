@@ -18,6 +18,8 @@ present(), ready(), progress() and uses_stock_runner() are polled by the UI at
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
+from typing import NamedTuple
 
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
@@ -27,6 +29,17 @@ from openpilot.sunnypilot.accelerators.jetlink import backend
 # written by jetlinkd and the joining state, read by the UI; a param because
 # the writer is another process
 P_PROGRESS = "AcceleratorProgress"
+
+
+class Daemon(NamedTuple):
+  """An offroad process the accelerator needs.
+
+  A description, not a PythonProcess: manager imports this package, so this
+  package cannot import manager. process_config owns the onroad gating.
+  """
+  name: str
+  module: str
+  should_run: Callable[..., bool]
 
 
 def present() -> bool:
@@ -78,6 +91,12 @@ def select_model(name: str) -> None:
 
 def active_model_name() -> str | None:
   return backend.active_model_name()
+
+
+def daemons() -> list[Daemon]:
+  """Offroad processes for process_config to build."""
+  return [Daemon("jetlinkd", "openpilot.sunnypilot.accelerators.jetlink.jetlinkd",
+                 lambda started, params, CP: backend.enabled())]
 
 
 def progress() -> dict | None:
