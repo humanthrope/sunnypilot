@@ -217,7 +217,7 @@ class TestTiciModelsPanel(OpenpilotTestCase):
     assert layout.accelerator_model_item.is_visible
 
   def test_toggle_writes_the_param_and_drops_the_runner_cache(self, params):
-    params.put("ModelRunnerTypeCache", 1)
+    params.put("ModelRunnerTypeCache", 1, block=True)
     with accelerator(present=True), mock.patch.object(ui_state_module().ui_state, "is_offroad", return_value=True):
       layout = self._layout()
       layout._set_link_state(True)
