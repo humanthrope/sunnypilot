@@ -6,11 +6,13 @@ See the LICENSE.md file in the root directory for more details.
 """
 from collections.abc import Callable
 from enum import Enum
+from typing import NamedTuple
 
 from openpilot.cereal import messaging, log, custom
 from opendbc.car.structs import car
 from opendbc.sunnypilot.car.interfaces import has_bsm
 from openpilot.common.params import Params
+from openpilot.sunnypilot import accelerators
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.display import OnroadBrightness
 from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_active_source
 from openpilot.sunnypilot.sunnylink.sunnylink_state import SunnylinkState
@@ -29,6 +31,16 @@ class OnroadTimerStatus(Enum):
   RESUME = 2
 
 
+class AcceleratorView(NamedTuple):
+  """What the UI knows about an off-board accelerator, built on the params pass when no
+  chestnut is fitted. Presence comes from the backend: the comma is the gadget and enumerates nothing."""
+  present: bool
+  ready: bool
+  progress: dict | None
+  uses_stock_runner: bool
+  state: str  # modelDataV2SP.acceleratorState, by enum name
+
+
 class UIStateSP:
   CP: "car.CarParams | None"
   has_longitudinal_control: bool
@@ -36,6 +48,8 @@ class UIStateSP:
   chestnut_active: bool | None
   chestnut_loading: bool
   is_offroad: Callable[[], bool]
+  sm: messaging.SubMaster
+  started: bool
 
   def __init__(self):
     self.params = Params()
@@ -55,6 +69,9 @@ class UIStateSP:
     self.active_bundle = None
     self.model_runner_tinygrad: bool = False
     self.active_runner_tinygrad: bool = False
+    self.accelerator_view: AcceleratorView | None = None
+    self.accelerator_progress: dict | None = None
+    self._accelerator_state_name: str = 'none'
     self.blindspot: bool = False
     self.chevron_metrics = None
     self.custom_interactive_timeout: int = 0
@@ -80,6 +97,38 @@ class UIStateSP:
       self.sunnylink_state.start()
     else:
       self.sunnylink_state.stop()
+    # read where sm is updated, so the params thread never touches a message
+    self._accelerator_state_name = str(self.sm['modelDataV2SP'].acceleratorState)
+
+  def received_since_started(self, service: str) -> bool:
+    """Defined by the UIState that mixes this in, which has the frame the drive started on."""
+    raise NotImplementedError
+
+  def _accelerator_state(self, view: AcceleratorView):
+    """ChestnutState for the accelerator view: progress param offroad, modelV2 and acceleratorState onroad.
+    The caller reads the view once: the params thread can drop it between two reads."""
+    from openpilot.selfdrive.ui.ui_state import ChestnutState  # defined by the class that mixes this in
+    if not self.started:
+      stage = str((view.progress or {}).get('stage', ''))
+      if not view.present:
+        return ChestnutState.DISCONNECTED
+      if stage and stage != 'ready':
+        return ChestnutState.FAILED if stage == 'failed' else ChestnutState.LOADING
+      return ChestnutState.READY if view.ready else ChestnutState.UNCOMPILED
+
+    model_seen = self.received_since_started("modelV2")
+    if model_seen and self.sm.alive["modelV2"] and self.sm["modelV2"].big:
+      return ChestnutState.ACTIVE
+    if not view.present:
+      return ChestnutState.DISCONNECTED
+    # attached, a pending join is loading, not a failed model
+    if view.state in ('joining', 'retrying') or not model_seen:
+      return ChestnutState.LOADING
+    if not view.ready:
+      return ChestnutState.UNCOMPILED
+    if view.state == 'running':
+      return ChestnutState.ACTIVE
+    return ChestnutState.FAILED
 
   def onroad_brightness_handle_alerts(self, _ui_state, alert):
     if not _ui_state.received_since_started("carState"):
@@ -176,9 +225,24 @@ class UIStateSP:
     self.model_runner_tinygrad = self.active_bundle is not None and self.active_bundle.get("runner") == "tinygrad"
     # runner the manager launches (process_config.is_tinygrad_model); with a chestnut the big slot decides
     self.active_runner_tinygrad = self.params.get("ModelRunnerTypeCache") == custom.ModelManagerSP.Runner.tinygrad
-    # stock only counts the default big model's compiled pkl. a downloaded big bundle runs on the
-    # chestnut just the same, so ChestnutState has to see it as available too.
-    self.chestnut_compiled = self.chestnut_compiled or self.model_runner_tinygrad
+    # read on the 5 Hz params pass, not per frame in a layout
+    self.accelerator_progress = accelerators.progress()
+    stock_runner = accelerators.uses_stock_runner()
+    # a downloaded big bundle runs on the chestnut too, so it counts as available, except
+    # under the accelerator override where stock modeld never loads it
+    if not stock_runner:
+      self.chestnut_compiled = self.chestnut_compiled or self.model_runner_tinygrad
+    # a fitted chestnut owns chestnut_state; the view exists only when there is something to show
+    view = None
+    if not self.sm['deviceState'].chestnutPresent:
+      present, ready = accelerators.present(), accelerators.ready()
+      if present or ready or self.accelerator_progress is not None or stock_runner:
+        view = AcceleratorView(present, ready, self.accelerator_progress, stock_runner, self._accelerator_state_name)
+    self.accelerator_view = view
+    # the Jetson configures the gadget ~25 s after a cold boot, after the one-shot
+    # usb_unknown decision; recognizing it late still clears "unknown"
+    if view is not None and view.present and self.usb_unknown:
+      self.usb_unknown = False
     self.blindspot = self.params.get_bool("BlindSpot")
     self.chevron_metrics = self.params.get("ChevronInfo")
     self.custom_interactive_timeout = self.params.get("InteractivityTimeout", return_default=True)
