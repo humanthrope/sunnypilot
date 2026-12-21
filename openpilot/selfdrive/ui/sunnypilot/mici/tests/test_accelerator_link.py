@@ -353,7 +353,7 @@ class TestAcceleratorLinkToggle(OpenpilotTestCase):
     from openpilot.system.ui.lib.application import MousePos
 
     params.remove(self.PARAM)
-    params.put("ModelRunnerTypeCache", 1)
+    params.put("ModelRunnerTypeCache", 1, block=True)
     toggle = AcceleratorLinkToggle()
     assert not toggle._checked
     toggle._handle_mouse_release(MousePos(0, 0))
