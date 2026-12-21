@@ -205,6 +205,16 @@ class TestCallConvention(unittest.TestCase):
     self.assertEqual(seen['args'], (), "positional args make TinyJit capture [0, 1, 2, 3]")
     self.assertEqual(seen['kwargs'], {'tfm': 'T', 'big_tfm': 'BT', 'frame': 'F', 'big_frame': 'BF'})
 
+  def test_both_call_sites_go_through_the_helper(self):
+    # a second direct call site would diverge again. Read the sources: importing
+    # model_state pulls in tinygrad and msgq, and this runs off the device
+    pkg = Path(warp_cache.__file__).parent
+    for name in ('warp_cache.py', 'model_state.py'):
+      for line in (pkg / name).read_text().splitlines():
+        stripped = line.strip()
+        if ('warp_jit(' in stripped or 'self.warp(' in stripped) and 'call_warp' not in stripped:
+          self.fail(f"{name} calls the warp JIT directly: {stripped}")
+
 
 if __name__ == "__main__":
   unittest.main()
