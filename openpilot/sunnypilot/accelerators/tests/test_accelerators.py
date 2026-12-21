@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from openpilot.sunnypilot import accelerators
+from openpilot.sunnypilot.accelerators import Daemon
 from openpilot.sunnypilot.accelerators.jetlink import backend, helpers
 
 
@@ -121,6 +122,18 @@ class MissingPackageTest(unittest.TestCase):
     with mock.patch.object(helpers, '_get', return_value=None):
       self.assertFalse(accelerators.ready())
       self.assertFalse(accelerators.uses_stock_runner())
+
+
+class DaemonTest(unittest.TestCase):
+  def test_jetlinkd_is_offered_and_gated_on_enabled(self):
+    (d,) = accelerators.daemons()
+    self.assertIsInstance(d, Daemon)
+    self.assertEqual(d.name, 'jetlinkd')
+    __import__(d.module)
+    with mock.patch.object(helpers, 'enabled', return_value=False):
+      self.assertFalse(d.should_run(False, None, None))
+    with mock.patch.object(helpers, 'enabled', return_value=True):
+      self.assertTrue(d.should_run(False, None, None))
 
 
 class TestProgress(unittest.TestCase):

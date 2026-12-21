@@ -655,6 +655,10 @@ class TestActiveBundle(OpenpilotTestCase):
   def setUp(self):
     super().setUp()
     helpers._LAST_VALIDATED_RAW.clear()
+    # the accelerator override decides on its own params; the slots are tested without it
+    patcher = mock.patch('openpilot.sunnypilot.accelerators.uses_stock_runner', return_value=False)
+    patcher.start()
+    self.addCleanup(patcher.stop)
 
   def test_active_source(self):
     for gpu, source in ((False, "qcom"), (True, "chestnut")):
@@ -681,6 +685,17 @@ class TestActiveBundle(OpenpilotTestCase):
     with mock.patch("openpilot.sunnypilot.models.helpers.chestnut_present", return_value=True):
       assert get_active_bundle(slot_params(qcom=raw_bundle("small"))) is None, \
         "an empty chestnut slot must not fall back to the qcom pick"
+
+  def test_jetlink_override_preserves_both_bundle_slots(self):
+    params = slot_params(qcom=raw_bundle("small"), chestnut=raw_bundle("big"))
+    with mock.patch("openpilot.sunnypilot.accelerators.uses_stock_runner", return_value=True):
+      assert get_active_bundle(params) is None
+      assert helpers.get_active_model_runner(params, force_check=True) == custom.ModelManagerSP.Runner.stock
+      assert ref_of(get_selected_bundle(params, "qcom")) == "small"
+      assert ref_of(get_selected_bundle(params, "chestnut")) == "big"
+    params.remove.assert_not_called()
+    with mock.patch("openpilot.sunnypilot.models.helpers.chestnut_present", return_value=False):
+      assert ref_of(get_active_bundle(params)) == "small"
 
   def test_empty_catalog_does_not_reset_slot(self):
     params = slot_params(qcom=raw_bundle("small"))
@@ -720,6 +735,54 @@ class TestLiveModelManifest(OpenpilotTestCase):
         except requests.RequestException as e:
           dead.append(f"{bundle.get('short_name')}: {type(e).__name__} {url}")
     assert not dead, "unreachable model URLs:\n" + "\n".join(dead)
+
+
+class TestEffectiveSmallBundle(OpenpilotTestCase):
+  """Under the jetlink override manager runs stock modeld, which loads the default
+  small model and never reads the stored qcom bundle, so the UI must not name it."""
+
+  @staticmethod
+  def _params(qcom: dict | None) -> mock.MagicMock:
+    params = mock.MagicMock()
+    params.get.side_effect = lambda key: {"ModelManager_ActiveBundle": qcom}.get(key)
+    return params
+
+  @staticmethod
+  def _raw_bundle(ref: str) -> dict:
+    bundle = custom.ModelManagerSP.ModelBundle.new_message()
+    bundle.ref = ref
+    bundle.minimumSelectorVersion = helpers.REQUIRED_JSON_VERSION
+    bundle.internalName = ref
+    bundle.displayName = ref
+    bundle.runner = custom.ModelManagerSP.Runner.tinygrad
+    return bundle.to_dict()
+
+  def test_override_hides_the_stored_bundle(self):
+    params = self._params(self._raw_bundle("custom_small"))
+    with mock.patch("openpilot.sunnypilot.accelerators.uses_stock_runner", return_value=True):
+      assert helpers.effective_small_bundle(params) is None
+
+  def test_without_override_reports_the_stored_bundle(self):
+    params = self._params(self._raw_bundle("custom_small"))
+    with mock.patch("openpilot.sunnypilot.accelerators.uses_stock_runner", return_value=False):
+      bundle = helpers.effective_small_bundle(params)
+    assert bundle is not None and bundle.ref == "custom_small"
+
+  def test_override_is_exactly_the_toggle(self):
+    # JetlinkEnabled true, nothing about the model (it defaults), link state or readiness
+    from openpilot.sunnypilot.accelerators.jetlink import helpers as jetlink_helpers
+    params = self._params(self._raw_bundle("custom_small"))
+
+    def stub(values):
+      return mock.patch.object(jetlink_helpers, "_get", side_effect=lambda key, default=None: values.get(key, default))
+
+    with stub({"JetlinkEnabled": True, "JetlinkModel": "m"}):
+      assert helpers.effective_small_bundle(params) is None
+    with stub({"JetlinkEnabled": True}):
+      assert helpers.effective_small_bundle(params) is None
+    with stub({"JetlinkModel": "m"}):
+      bundle = helpers.effective_small_bundle(params)
+    assert bundle is not None and bundle.ref == "custom_small"
 
 
 if __name__ == '__main__':
