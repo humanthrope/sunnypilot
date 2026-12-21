@@ -74,7 +74,7 @@ class TestGadgetAlert(unittest.TestCase):
 class TestDormant(unittest.TestCase):
   def setUp(self):
     self.tmp = Path(tempfile.mkdtemp())
-    for name in ('DORMANT',):
+    for name in ('DORMANT', 'SHUTDOWN_REQUEST'):
       patcher = mock.patch.object(helpers, name, self.tmp / name.lower())
       self.addCleanup(patcher.stop)
       patcher.start()
@@ -104,6 +104,23 @@ class TestDormant(unittest.TestCase):
       assert helpers.gadget_present()
       (self.tmp / 'cc').write_text('0')
       assert not helpers.gadget_present()
+
+  def test_shutdown_request_round_trip(self):
+    assert helpers.pending_shutdown() is None
+    assert helpers.request_shutdown('car battery')
+    assert helpers.pending_shutdown() == 'car battery'
+    helpers.finish_shutdown()
+    assert helpers.pending_shutdown() is None
+
+  def test_await_shutdown_gives_up_and_cleans_up(self):
+    helpers.request_shutdown('car battery')
+    assert not helpers.await_shutdown(0.3)
+    assert helpers.pending_shutdown() is None
+
+  def test_await_shutdown_returns_when_taken(self):
+    helpers.request_shutdown('car battery')
+    helpers.finish_shutdown()
+    assert helpers.await_shutdown(0.3)
 
 
 class TestUnchunkedSuffix(unittest.TestCase):

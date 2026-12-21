@@ -12,6 +12,8 @@ off, on but not provisioned, and ready gets told, and that a missing package
 or a backend that hangs costs the large model and nothing else. No hardware.
 """
 import sys
+import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -151,6 +153,38 @@ class TestProgress(unittest.TestCase):
       accelerators.report_progress('build', 0.5)
       params.return_value.remove.side_effect = RuntimeError("params gone")
       accelerators.clear_progress()
+
+
+class TestShutdown(unittest.TestCase):
+  def test_disabled_costs_one_param_read_and_nothing_else(self):
+    with mock.patch.object(helpers, 'enabled', return_value=False), \
+         mock.patch.object(backend, 'shutdown') as request:
+      accelerators.shutdown('car battery')
+    request.assert_not_called()
+
+  def test_the_request_is_forwarded_with_the_bound(self):
+    with mock.patch.object(helpers, 'enabled', return_value=True), \
+         mock.patch.object(backend, 'shutdown') as request:
+      accelerators.shutdown('car battery', timeout=3.0)
+    request.assert_called_once_with('car battery', 3.0)
+
+  def test_a_backend_that_hangs_cannot_hold_hardwared(self):
+    release = threading.Event()
+    self.addCleanup(release.set)
+    with mock.patch.object(helpers, 'enabled', return_value=True), \
+         mock.patch.object(backend, 'shutdown', side_effect=lambda *a: release.wait(30)), \
+         mock.patch.object(accelerators.cloudlog, 'warning') as warn:
+      t0 = time.monotonic()
+      accelerators.shutdown('car battery', timeout=0.2)
+      self.assertLess(time.monotonic() - t0, 2.0)
+    warn.assert_called_once()
+
+  def test_a_backend_that_raises_is_logged_not_propagated(self):
+    with mock.patch.object(helpers, 'enabled', return_value=True), \
+         mock.patch.object(backend, 'shutdown', side_effect=RuntimeError('no')), \
+         mock.patch.object(accelerators.cloudlog, 'exception') as log:
+      accelerators.shutdown('car battery', timeout=1.0)
+    log.assert_called_once()
 
 
 if __name__ == '__main__':

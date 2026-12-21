@@ -44,6 +44,8 @@ RECONNECT_BACKOFF = 5.0    # after the link itself failed
 # do. The server sleeps 120 s after the gadget goes; a stop inside the hold
 # rejoins at once, one outside it costs the ~8 s wake
 DORMANT_HOLD = 60.0
+# a sleeping Jetson wakes on the bind: ~6 s to a kernel, ~1 s to enumerate
+WAKE_TIMEOUT = 20.0
 
 
 def _timed_out(e: BaseException) -> bool:
@@ -263,6 +265,28 @@ class Jetlinkd:
     selected = helpers.selected_model()
     return selected is not None and selected.get('oid') != spec.sha256
 
+  def shutdown_jetson(self, reason: str) -> None:
+    """hardwared is shutting the comma down and wants the Jetson off too.
+    The request file is removed whatever happens: hardwared is waiting on it."""
+    cloudlog.warning("jetlink: shutting the jetson down: %s", reason)
+    try:
+      if self.dormant:
+        self.wake()
+      client = self.client if self.open_link() else None
+      if client is None:
+        raise RuntimeError("could not present the gadget")
+      deadline = time.monotonic() + WAKE_TIMEOUT
+      while not helpers.host_attached():
+        if self.stop or time.monotonic() > deadline:
+          raise TimeoutError(f"no jetson attached within {WAKE_TIMEOUT:.0f} s")
+        time.sleep(0.25)
+      resp = client.shutdown(reason, timeout=5.0)
+      cloudlog.warning("jetlink: jetson answered the shutdown request: %s", resp)
+    except Exception:
+      cloudlog.exception("jetlink: could not shut the jetson down")
+    finally:
+      helpers.finish_shutdown()
+
   # -- main loop ------------------------------------------------------------
 
   def backoff(self) -> float:
@@ -282,6 +306,11 @@ class Jetlinkd:
         self.close_link()
       if self.dormant:
         self.wake()
+      return
+
+    reason = helpers.pending_shutdown()
+    if reason is not None:
+      self.shutdown_jetson(reason)
       return
 
     if self.dormant:
