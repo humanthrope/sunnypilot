@@ -13,6 +13,7 @@ attempt it repeats for as long as the car is parked.
 
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -212,6 +213,92 @@ class TestProvisionCost(unittest.TestCase):
     assert callable(kwargs['should_stop'])
     spec = self.cache.spec
     assert self.cache.stores == 1 and spec is not None and spec.sha256 == 'deadbeef'
+
+  def test_stop_is_polled_through_the_long_wait(self):
+    d = jetlinkd.Jetlinkd()
+    d.client = serving_client()
+    with mock.patch.object(jetlinkd.helpers, 'set_engine_ready'):
+      d.provision()
+    should_stop = d.client.ensure_engine.call_args.kwargs['should_stop']
+    assert should_stop() is False
+    d.request_stop()
+    assert should_stop() is True
+
+
+class TestBackoff(unittest.TestCase):
+  def test_it_doubles_and_then_stops(self):
+    d = jetlinkd.Jetlinkd()
+    seen = []
+    for _ in range(8):
+      d.failures += 1
+      seen.append(d.backoff())
+    assert seen[:5] == [30.0, 60.0, 120.0, 240.0, 480.0]
+    assert seen[-1] == jetlinkd.RETRY_BACKOFF_MAX
+
+
+class TestStepOnFailure(unittest.TestCase):
+  def _step(self, d, provision) -> mock.Mock:
+    close_link = mock.Mock()
+    for p in (mock.patch.object(jetlinkd, 'accelerators', mock.Mock()),
+              mock.patch.object(jetlinkd.helpers, 'enabled', return_value=True),
+              mock.patch.object(jetlinkd.helpers, 'host_attached', return_value=True),
+              mock.patch.object(d, 'open_link', return_value=True),
+              mock.patch.object(d, 'provision', provision),
+              mock.patch.object(d, 'close_link', close_link)):
+      self.addCleanup(p.stop)
+      p.start()
+    d.step()
+    return close_link
+
+  def test_a_timeout_keeps_the_gadget_presented(self):
+    # unbinding makes the host re-enumerate; on every retry that was hours of
+    # connect/disconnect against a Jetson not running the server
+    d = jetlinkd.Jetlinkd()
+    d.client = object()
+    with mock.patch.object(jetlinkd, '_timed_out', return_value=True):
+      close_link = self._step(d, mock.Mock(side_effect=RuntimeError('no reply')))
+    assert close_link.call_count == 0
+    assert d.failures == 1
+    assert d.next_provision > time.monotonic()
+
+  def test_anything_else_reopens_the_link(self):
+    d = jetlinkd.Jetlinkd()
+    d.client = object()
+    with mock.patch.object(jetlinkd, '_timed_out', return_value=False):
+      close_link = self._step(d, mock.Mock(side_effect=RuntimeError('desynced')))
+    assert close_link.call_count == 1
+    assert d.failures == 1
+
+  def test_a_host_that_arrives_does_not_serve_out_the_old_backoff(self):
+    d = jetlinkd.Jetlinkd()
+    d.failures = 6
+    d.next_provision = time.monotonic() + jetlinkd.RETRY_BACKOFF_MAX
+    provision = mock.Mock(return_value=True)
+    self._step(d, provision)
+    assert provision.call_count == 1
+    assert d.failures == 0
+    assert d.ready is True
+
+
+class TestTimedOut(unittest.TestCase):
+  def test_without_the_package_it_assumes_the_worst(self):
+    # No jetlink installed means no way to tell a timeout from a desync, and
+    # reopening a healthy link is cheaper than reusing a broken one.
+    assert jetlinkd._timed_out(RuntimeError('boom')) is False
+
+  def test_it_follows_jetlink_own_distinction(self):
+    class LinkError(IOError):
+      pass
+
+    class LinkTimeout(LinkError):
+      pass
+
+    mods = {'jetlink': types.ModuleType('jetlink'),
+            'jetlink.transport': types.ModuleType('jetlink.transport'),
+            'jetlink.transport.base': types.SimpleNamespace(LinkError=LinkError, LinkTimeout=LinkTimeout)}
+    with mock.patch.dict(sys.modules, mods):
+      assert jetlinkd._timed_out(LinkTimeout('no reply in time')) is True
+      assert jetlinkd._timed_out(LinkError('stream desynced')) is False
 
 
 class BuildEtaTest(unittest.TestCase):

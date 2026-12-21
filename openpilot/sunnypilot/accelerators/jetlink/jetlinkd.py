@@ -21,26 +21,50 @@ onroad; on the handover the gadget briefly unbinds and the Jetson re-enumerates.
 from __future__ import annotations
 
 import functools
+import signal
 import time
 
+from openpilot.common.realtime import Ratekeeper
 from openpilot.common.swaglog import cloudlog
 
 from openpilot.sunnypilot import accelerators
 from openpilot.common.params import Params
 from openpilot.sunnypilot.accelerators.jetlink import helpers, spec_cache
 
+POLL_HZ = 2.0
+RETRY_BACKOFF = 30.0       # after a failed provision
+RETRY_BACKOFF_MAX = 900.0  # ceiling once the failures keep coming
 RECONNECT_BACKOFF = 5.0    # after the link itself failed
+
+
+def _timed_out(e: BaseException) -> bool:
+  """Did the exchange time out with the stream still usable?
+
+  Only LinkTimeout leaves the stream in sync; every other LinkError does not.
+  """
+  try:
+    from jetlink.transport.base import LinkTimeout
+  except ImportError:
+    return False  # cannot tell, so reopen
+  return isinstance(e, LinkTimeout)
 
 
 class Jetlinkd:
   def __init__(self):
     self.client = None
     self.stop = False
+    self.ready = False
     self.next_attempt = 0.0
+    self.next_provision = 0.0
+    self.failures = 0
+    self.was_attached = False
     self.fetch_failed = False
     self.verified = False   # the server has confirmed the ready param this attach
 
   # -- lifecycle ------------------------------------------------------------
+
+  def request_stop(self, *_) -> None:
+    self.stop = True
 
   def close_link(self) -> None:
     """Always go through this: a FunctionFS owner that exits without closing
@@ -199,3 +223,93 @@ class Jetlinkd:
     except OSError:
       return None
     return model_path
+
+  # -- main loop ------------------------------------------------------------
+
+  def backoff(self) -> float:
+    """Wait before provisioning again, doubling per failure.
+
+    A powered Jetson that never answers would otherwise be retried 120 times
+    an hour for as long as the car is parked, each a round of USB churn.
+    """
+    return min(RETRY_BACKOFF * 2 ** (self.failures - 1), RETRY_BACKOFF_MAX)
+
+  def step(self) -> None:
+    if not helpers.enabled():
+      if self.client is not None or self.ready:
+        cloudlog.warning("jetlink: disabled, releasing the link")
+        helpers.set_engine_ready(None)
+        self.ready = False
+        self.close_link()
+      return
+
+    if time.monotonic() < self.next_attempt:
+      return
+    if not self.open_link():
+      return
+
+    attached = helpers.host_attached()
+    if attached != self.was_attached:
+      cloudlog.warning("jetlink: jetson %s", "attached" if attached else "gone")
+      self.was_attached = attached
+      if attached:
+        # a host that has just arrived gets a clean slate rather than a backoff
+        # earned by whatever was on the link before it
+        self.failures = 0
+        self.next_provision = 0.0
+        self.verified = False
+      else:
+        # it powered down or rebooted. Readiness is about the engine on the
+        # Jetson, which survives; modeld reconnects on its own
+        self.ready = False
+    if not attached:
+      return
+    # provisioning backs off on its own timer, so a long wait for an
+    # unresponsive server still watches for one that reappears
+    if time.monotonic() < self.next_provision:
+      return
+
+    try:
+      self.ready = self.provision()
+      self.failures = 0
+      self.next_provision = 0.0
+    except Exception as e:
+      cloudlog.exception("jetlink: provisioning failed")
+      accelerators.report_progress('failed', 1.0, 'see the log')
+      self.ready = False
+      # only reopen when the link itself is suspect: unbinding makes the host
+      # re-enumerate, and doing that for a server that is not up yet is hours
+      # of USB churn
+      if not _timed_out(e):
+        self.close_link()
+      self.failures += 1
+      self.next_provision = time.monotonic() + self.backoff()
+
+  def run(self) -> None:
+    rk = Ratekeeper(POLL_HZ)
+    try:
+      while not self.stop:
+        rk.keep_time()
+        try:
+          self.step()
+        except Exception:
+          # nothing may escape: restarting in a loop is worse than sitting out a cycle
+          cloudlog.exception("jetlink: unhandled error")
+          self.close_link()
+          self.next_attempt = time.monotonic() + RECONNECT_BACKOFF
+    finally:
+      self.close_link()
+    cloudlog.warning("jetlink: stopped")
+
+
+def main() -> None:
+  d = Jetlinkd()
+  # manager stops this at the onroad transition; closing the link properly is
+  # what keeps the driver healthy for modeld
+  signal.signal(signal.SIGTERM, d.request_stop)
+  signal.signal(signal.SIGINT, d.request_stop)
+  d.run()
+
+
+if __name__ == "__main__":
+  main()
