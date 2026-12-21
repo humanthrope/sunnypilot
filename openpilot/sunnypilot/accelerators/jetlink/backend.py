@@ -32,6 +32,10 @@ INFERENCE_TIMEOUT = 0.5
 # letting go of the endpoints
 PRESENT_TIMEOUT = 5.0
 
+# how long hardwared waits for jetlinkd to shut the Jetson down. Wake from
+# suspend is ~8 s to a server
+SHUTDOWN_TIMEOUT = 25.0
+
 _missing_reported = False
 
 
@@ -296,3 +300,24 @@ def active_model_name() -> str | None:
   if not ready():
     return None
   return next((m['name'] for m in model_choices() if m['selected']), None)
+
+
+def shutdown(reason: str, timeout: float = SHUTDOWN_TIMEOUT) -> None:
+  """Take the Jetson down with the comma. Runs in hardwared, which cannot
+  touch the link: jetlinkd owns the gadget offroad and is the only one that
+  can wake a sleeping Jetson. Hand the request over and wait; the wake and one
+  round trip take ~10 s, and manager will not kill jetlinkd until this returns.
+
+  Skipped when no Jetson is known to be there (dormant counts as there). A
+  jetlinkd busy in a long provision will not see the request; the timeout
+  covers that.
+  """
+  if not helpers.enabled() or not helpers.gadget_present():
+    return
+  cloudlog.warning("jetlink: asking the jetson to power off: %s", reason)
+  if not helpers.request_shutdown(reason):
+    return
+  if helpers.await_shutdown(timeout):
+    cloudlog.warning("jetlink: shutdown request handed to the jetson")
+  else:
+    cloudlog.warning("jetlink: nobody took the shutdown request within %.0f s", timeout)

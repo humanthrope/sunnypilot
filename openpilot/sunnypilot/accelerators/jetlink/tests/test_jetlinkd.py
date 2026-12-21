@@ -296,7 +296,7 @@ class TestParked(unittest.TestCase):
       p = mock.patch.object(jetlinkd, target, new)
       self.addCleanup(p.stop)
       p.start()
-    for name, value in (('DORMANT', self.tmp / 'dormant'),):
+    for name, value in (('DORMANT', self.tmp / 'dormant'), ('SHUTDOWN_REQUEST', self.tmp / 'shutdown')):
       p = mock.patch.object(jetlinkd.helpers, name, value)
       self.addCleanup(p.stop)
       p.start()
@@ -394,6 +394,33 @@ class TestParked(unittest.TestCase):
       d.step()
     assert not d.dormant
     assert not jetlinkd.helpers.dormant()
+
+  def test_a_shutdown_request_is_carried_to_the_jetson(self):
+    d = self.daemon()
+    d.started = time.monotonic() - jetlinkd.DORMANT_HOLD
+    d.step()
+    assert d.dormant
+    jetlinkd.helpers.request_shutdown('car battery')
+    d.step()
+    assert not d.dormant
+    assert d.open_link.call_count == 2  # presented it again to wake it
+    d.client.shutdown.assert_called_once_with('car battery', timeout=5.0)
+    assert jetlinkd.helpers.pending_shutdown() is None
+
+  def test_a_shutdown_request_is_consumed_even_when_it_fails(self):
+    d = self.daemon()
+    d.client.shutdown.side_effect = RuntimeError('link died')
+    jetlinkd.helpers.request_shutdown('car battery')
+    d.step()
+    assert jetlinkd.helpers.pending_shutdown() is None
+
+  def test_a_shutdown_request_waits_for_the_jetson_to_wake(self):
+    d = self.daemon()
+    attached = iter([False, False, True])
+    with mock.patch.object(jetlinkd.helpers, 'host_attached', side_effect=lambda: next(attached)):
+      jetlinkd.helpers.request_shutdown('car battery')
+      d.step()
+    d.client.shutdown.assert_called_once()
 
 
 class TestTimedOut(unittest.TestCase):

@@ -119,6 +119,8 @@ def link_configured() -> bool:
 # sleep (Jetlinkd.go_dormant). Presence comes from this, not the UDC; a marker
 # whose writer is dead is a leftover from a kill
 DORMANT = Path("/dev/shm/jetlink-dormant")
+# hardwared's request to power the Jetson off; see backend.shutdown
+SHUTDOWN_REQUEST = Path("/dev/shm/jetlink-shutdown")
 
 
 def set_dormant(on: bool) -> None:
@@ -144,6 +146,41 @@ def dormant() -> bool:
   except PermissionError:
     pass  # alive, just not ours to signal
   return True
+
+
+def request_shutdown(reason: str) -> bool:
+  try:
+    SHUTDOWN_REQUEST.write_text(json.dumps({'reason': reason}))
+    return True
+  except OSError:
+    cloudlog.exception("jetlink: could not write the shutdown request")
+    return False
+
+
+def pending_shutdown() -> str | None:
+  """The reason in a shutdown request that has not been dealt with, if any."""
+  try:
+    return str(json.loads(SHUTDOWN_REQUEST.read_text()).get('reason', ''))
+  except (OSError, ValueError):
+    return None
+
+
+def finish_shutdown() -> None:
+  try:
+    SHUTDOWN_REQUEST.unlink(missing_ok=True)
+  except OSError:
+    cloudlog.exception("jetlink: could not remove the shutdown request")
+
+
+def await_shutdown(timeout: float) -> bool:
+  """Wait for jetlinkd to take the request. False if nobody did in time."""
+  deadline = time.monotonic() + timeout
+  while time.monotonic() < deadline:
+    if not SHUTDOWN_REQUEST.exists():
+      return True
+    time.sleep(0.25)
+  finish_shutdown()
+  return False
 
 
 # a USB3 link recovery passes through "addressed" for a moment, and presence

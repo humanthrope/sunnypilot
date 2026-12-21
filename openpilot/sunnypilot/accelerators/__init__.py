@@ -17,6 +17,8 @@ present(), ready(), progress() and uses_stock_runner() are polled by the UI at
 """
 from __future__ import annotations
 
+import threading
+
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 
@@ -103,3 +105,25 @@ def clear_progress() -> None:
     Params().remove(P_PROGRESS)
   except Exception:
     cloudlog.exception("accelerators: could not clear progress")
+
+
+def shutdown(reason: str = '', timeout: float = 25.0) -> None:
+  """The device is powering off for good. Tell the Jetson, within `timeout`.
+
+  hardwared calls this before DoShutdown and publishes no deviceState until it
+  returns, so the request runs on a thread and is abandoned at the deadline.
+  """
+  if not backend.enabled():
+    return
+
+  def request():
+    try:
+      backend.shutdown(reason, timeout)
+    except Exception:
+      cloudlog.exception("accelerators: shutdown request failed")
+
+  t = threading.Thread(target=request, name='accelerator-shutdown', daemon=True)
+  t.start()
+  t.join(timeout)
+  if t.is_alive():
+    cloudlog.warning("accelerators: shutdown request still pending after %.0f s, going on without it", timeout)
