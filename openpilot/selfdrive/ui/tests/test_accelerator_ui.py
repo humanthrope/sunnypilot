@@ -193,3 +193,99 @@ class TestUIStateAcceleratorView(OpenpilotTestCase):
       assert view is not None and view.state == 'joining'
     finally:
       self._restore(saved)
+
+
+class TestTiciModelsPanel(OpenpilotTestCase):
+  CHOICES = [{'name': 'Cinque Terre', 'selected': True, 'cached': True},
+             {'name': 'Lebowski', 'selected': False, 'cached': False}]
+
+  @staticmethod
+  def _layout():
+    from openpilot.selfdrive.ui.sunnypilot.layouts.settings.models import ModelsLayout
+    return ModelsLayout()
+
+  def test_hidden_on_a_plain_device(self, params):
+    with accelerator():
+      layout = self._layout()
+    assert not layout.accelerator_link_item.is_visible
+    assert not layout.accelerator_model_item.is_visible
+
+  def test_shown_with_an_accelerator(self, params):
+    with accelerator(present=True, choices=self.CHOICES):
+      layout = self._layout()
+    assert layout.accelerator_link_item.is_visible
+    assert layout.accelerator_model_item.is_visible
+
+  def test_toggle_writes_the_param_and_drops_the_runner_cache(self, params):
+    params.put("ModelRunnerTypeCache", 1, block=True)
+    with accelerator(present=True), mock.patch.object(ui_state_module().ui_state, "is_offroad", return_value=True):
+      layout = self._layout()
+      layout._set_link_state(True)
+      assert params.get_bool("JetlinkEnabled") is True
+      assert params.get("ModelRunnerTypeCache") is None
+      layout._set_link_state(False)
+      assert params.get_bool("JetlinkEnabled") is False
+
+  def test_toggle_is_inert_onroad(self, params):
+    params.remove("JetlinkEnabled")
+    with accelerator(present=True), mock.patch.object(ui_state_module().ui_state, "is_offroad", return_value=False):
+      layout = self._layout()
+      layout._set_link_state(True)
+      assert params.get("JetlinkEnabled") is None
+      assert layout.accelerator_link_item.action_item.get_state() is False
+
+  def test_picker_selects_through_the_module_api(self, params):
+    from openpilot.system.ui.widgets import DialogResult
+    with accelerator(present=True, choices=self.CHOICES), \
+         mock.patch("openpilot.sunnypilot.accelerators.select_model") as select, \
+         mock.patch.object(ui_state_module().ui_state, "is_offroad", return_value=True), \
+         mock.patch("openpilot.system.ui.lib.application.gui_app.push_widget"):
+      layout = self._layout()
+      layout._open_accelerator_dialog()
+      assert layout.accelerator_dialog is not None
+      layout.accelerator_dialog.selection = 'Lebowski'
+      layout._on_accelerator_selected(DialogResult.CONFIRM)
+      select.assert_called_once_with('Lebowski')
+      assert params.get("ModelManager_DownloadRef") is None
+
+  def test_picker_is_inert_onroad(self, params):
+    from openpilot.system.ui.widgets import DialogResult
+    with accelerator(present=True, choices=self.CHOICES), \
+         mock.patch("openpilot.sunnypilot.accelerators.select_model") as select, \
+         mock.patch.object(ui_state_module().ui_state, "is_offroad", return_value=False), \
+         mock.patch("openpilot.system.ui.lib.application.gui_app.push_widget"):
+      layout = self._layout()
+      layout._open_accelerator_dialog()
+      layout.accelerator_dialog.selection = 'Lebowski'
+      layout._on_accelerator_selected(DialogResult.CONFIRM)
+      select.assert_not_called()
+
+  def test_status_note_names_the_accelerator_not_the_chestnut(self, params):
+    from openpilot.selfdrive.ui.sunnypilot.ui_state import AcceleratorView
+    ui_state = ui_state_module().ui_state
+    saved = ui_state.accelerator_view, ui_state.chestnut_present
+    try:
+      ui_state.chestnut_present = False
+      with accelerator(present=True, choices=self.CHOICES), \
+           mock.patch("openpilot.selfdrive.ui.sunnypilot.layouts.settings.models.big_model_state", return_value=None):
+        layout = self._layout()
+        ui_state.accelerator_view = AcceleratorView(True, False, None, True, 'none')
+        note = layout._status_note()
+        assert "chestnut" not in note
+        assert "Cinque Terre will drive when the accelerator is ready." == note
+        ui_state.accelerator_view = AcceleratorView(True, True, None, True, 'none')
+        note = layout._status_note()
+        assert note.startswith("Cinque Terre will drive.") and "chestnut" not in note
+    finally:
+      ui_state.accelerator_view, ui_state.chestnut_present = saved
+
+  def test_panel_renders(self, params):
+    import raylib_nb as rl
+    with accelerator(present=True, choices=self.CHOICES):
+      layout = self._layout()
+      layout.render(rl.Rectangle(0, 0, 800, 600))
+
+
+def ui_state_module():
+  from openpilot.selfdrive.ui import ui_state
+  return ui_state
