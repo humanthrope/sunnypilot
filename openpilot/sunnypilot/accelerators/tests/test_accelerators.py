@@ -12,9 +12,77 @@ off, on but not provisioned, and ready gets told, and that a missing package
 or a backend that hangs costs the large model and nothing else. No hardware.
 """
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from openpilot.sunnypilot import accelerators
+from openpilot.sunnypilot.accelerators.jetlink import backend, helpers
+
+
+class SelectionTest(unittest.TestCase):
+  """ready() is params only, and every answer follows from three params."""
+
+  def configure(self, enabled=None, model=None, ready_sha=None, spec_sha=None, gadget_error=None):
+    params = {helpers.P_ENABLED: enabled, helpers.P_MODEL: model, helpers.P_READY: ready_sha}
+    for p in (mock.patch.object(helpers, '_get', side_effect=lambda k, d=None: params.get(k, d)),
+              mock.patch.object(helpers, 'gadget_error', return_value=gadget_error),
+              mock.patch.object(helpers, 'host_attached', return_value=False),
+              mock.patch.object(helpers, 'selected_model',
+                                return_value={'name': model, 'oid': 'a' * 64} if model else None),
+              mock.patch.object(backend.spec_cache, 'load',
+                                return_value=SimpleNamespace(sha256=spec_sha) if spec_sha else None)):
+      p.start()
+      self.addCleanup(p.stop)
+    helpers._last_configured = 0.0
+
+  def test_disabled_by_absence(self):
+    self.configure(enabled=None, model='m', ready_sha='a' * 64, spec_sha='a' * 64)
+    self.assertFalse(accelerators.present())
+    self.assertFalse(accelerators.ready())
+    self.assertIsNone(accelerators.unavailable_reason())
+    self.assertFalse(accelerators.uses_stock_runner())
+
+  def test_disabled_explicitly(self):
+    self.configure(enabled=False, model='m', ready_sha='a' * 64, spec_sha='a' * 64, gadget_error='no gadget')
+    self.assertFalse(accelerators.present())
+    self.assertFalse(accelerators.ready())
+    # A device with the feature off is never nagged about its kernel.
+    self.assertIsNone(accelerators.unavailable_reason())
+    self.assertFalse(accelerators.uses_stock_runner())
+
+  def test_enabled_but_not_provisioned(self):
+    self.configure(enabled=True, model='m', ready_sha=None, spec_sha=None)
+    self.assertFalse(accelerators.ready())
+    self.assertIsNone(accelerators.unavailable_reason())
+    self.assertIsNone(accelerators.active_model_name())
+
+  def test_enabled_with_a_broken_gadget_says_why(self):
+    self.configure(enabled=True, model='m', ready_sha='a' * 64, spec_sha='a' * 64, gadget_error='no gadget')
+    self.assertFalse(accelerators.ready())
+    self.assertEqual(accelerators.unavailable_reason(), 'no gadget')
+
+  def test_ready(self):
+    self.configure(enabled=True, model='m', ready_sha='a' * 64, spec_sha='a' * 64)
+    self.assertTrue(accelerators.ready())
+    self.assertIsNone(accelerators.unavailable_reason())
+    self.assertTrue(accelerators.uses_stock_runner())
+
+  def test_an_old_engine_is_not_the_new_selection(self):
+    self.configure(enabled=True, model='m', ready_sha='b' * 64, spec_sha='b' * 64)
+    self.assertFalse(accelerators.ready())
+
+  def test_stock_runner_is_the_toggle_alone(self):
+    # configuration only, never link state or ready(): a late boot cannot move
+    # manager between modelds mid-drive. The model defaults through
+    # selected_model(), so it is not part of it either
+    self.configure(enabled=True, model=None)
+    self.assertTrue(accelerators.uses_stock_runner())
+    self.configure(enabled=True, model='m')
+    with mock.patch.object(helpers, 'link_configured', return_value=False):
+      self.assertTrue(accelerators.uses_stock_runner())
+    self.configure(enabled=None, model='m')
+    with mock.patch.object(helpers, 'link_configured', return_value=True):
+      self.assertFalse(accelerators.uses_stock_runner())
 
 
 class TestProgress(unittest.TestCase):
