@@ -48,6 +48,8 @@ class UIStateSP:
   chestnut_active: bool | None
   chestnut_loading: bool
   is_offroad: Callable[[], bool]
+  sm: messaging.SubMaster
+  started: bool
 
   def __init__(self):
     self.params = Params()
@@ -98,10 +100,14 @@ class UIStateSP:
     # read where sm is updated, so the params thread never touches a message
     self._accelerator_state_name = str(self.sm['modelDataV2SP'].acceleratorState)
 
-  def _accelerator_state(self):
-    """ChestnutState for the accelerator view: progress param offroad, modelV2 and acceleratorState onroad"""
+  def received_since_started(self, service: str) -> bool:
+    """Defined by the UIState that mixes this in, which has the frame the drive started on."""
+    raise NotImplementedError
+
+  def _accelerator_state(self, view: AcceleratorView):
+    """ChestnutState for the accelerator view: progress param offroad, modelV2 and acceleratorState onroad.
+    The caller reads the view once: the params thread can drop it between two reads."""
     from openpilot.selfdrive.ui.ui_state import ChestnutState  # defined by the class that mixes this in
-    view = self.accelerator_view
     if not self.started:
       stage = str((view.progress or {}).get('stage', ''))
       if not view.present:
@@ -110,7 +116,7 @@ class UIStateSP:
         return ChestnutState.FAILED if stage == 'failed' else ChestnutState.LOADING
       return ChestnutState.READY if view.ready else ChestnutState.UNCOMPILED
 
-    model_seen = self.sm.recv_frame["modelV2"] > self.started_frame
+    model_seen = self.received_since_started("modelV2")
     if model_seen and self.sm.alive["modelV2"] and self.sm["modelV2"].big:
       return ChestnutState.ACTIVE
     if not view.present:
@@ -234,7 +240,7 @@ class UIStateSP:
         view = AcceleratorView(present, ready, self.accelerator_progress, stock_runner, self._accelerator_state_name)
     self.accelerator_view = view
     # the Jetson configures the gadget ~25 s after a cold boot, after the one-shot
-    # usb_unknown decision; recognising it late still clears "unknown"
+    # usb_unknown decision; recognizing it late still clears "unknown"
     if view is not None and view.present and self.usb_unknown:
       self.usb_unknown = False
     self.blindspot = self.params.get_bool("BlindSpot")

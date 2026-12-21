@@ -12,13 +12,13 @@ gets captured lives in warp_cache, so jetlinkd's fallback builds the same pickle
 """
 import argparse
 
-from openpilot.selfdrive.modeld.compile_modeld import _parse_size
-from openpilot.sunnypilot.accelerators.jetlink.warp_cache import compile_warp
+from openpilot.sunnypilot.accelerators.jetlink.warp_cache import compile_warp, frame_prepare_module
 
 if __name__ == "__main__":
+  parse_size = frame_prepare_module().parse_size
   p = argparse.ArgumentParser()
-  p.add_argument('--camera-resolution', type=_parse_size, required=True, help='camera resolution WxH')
-  p.add_argument('--model-size', type=_parse_size, required=True, help='model input WxH')
+  p.add_argument('--camera-resolution', type=parse_size, required=True, help='camera resolution WxH')
+  p.add_argument('--model-size', type=parse_size, required=True, help='model input WxH')
   p.add_argument('--output', required=True)
   args = p.parse_args()
 

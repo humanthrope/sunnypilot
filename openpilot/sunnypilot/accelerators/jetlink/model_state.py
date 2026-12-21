@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 import numpy as np
 from tinygrad.device import Device
@@ -37,6 +37,16 @@ from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
 SLOW_FRAME = 0.05  # the full 20 Hz budget, not just the largest outliers
+
+
+def image_size(model) -> tuple[int, int] | None:
+  """(height, width) of a stock ModelState's warped image input, or None if it has none.
+
+  modeld's ModelState keys it new_img, (shape, dtype) with shape (2, 6, H, W):
+  both cameras, already warped.
+  """
+  entry = getattr(model, 'input_shapes', {}).get('new_img')
+  return None if entry is None else tuple(entry[0][-2:])
 
 
 class JetlinkModelState(ModelStateBase):
@@ -60,9 +70,9 @@ class JetlinkModelState(ModelStateBase):
     self.warp = warp if warp is not None else warp_cache.load_warp(cam_w, cam_h, img_w * 2, img_h * 2)
 
     # the small ModelState is only a geometry cross-check now
-    small_img = small.input_shapes['img'] if small is not None else None
-    if small_img is not None and tuple(small_img[2:]) != tuple(spec.input_shapes['img'][2:]):
-      raise RuntimeError(f"warp geometry {small_img[2:]} does not match the large model "
+    small_img = image_size(small) if small is not None else None
+    if small_img is not None and small_img != tuple(spec.input_shapes['img'][2:]):
+      raise RuntimeError(f"warp geometry {small_img} does not match the large model "
                          + f"{spec.input_shapes['img'][2:]}; a large-model warp JIT is needed")
 
     self.input_shapes = spec.input_shapes
@@ -98,7 +108,7 @@ class JetlinkModelState(ModelStateBase):
   def slice_outputs(self, model_outputs: np.ndarray, output_slices: dict[str, slice]) -> dict[str, np.ndarray]:
     return {k: model_outputs[np.newaxis, v] for k, v in output_slices.items()}
 
-  def run(self, bufs: dict[str, VisionBuf], transforms: dict[str, np.ndarray],
+  def run(self, bufs: Mapping[str, VisionBuf | np.ndarray], transforms: dict[str, np.ndarray],
           inputs: dict[str, np.ndarray], after_enqueue: Callable[[], None] | None = None) -> dict[str, np.ndarray]:
     for key in bufs.keys():
       ptr = np.frombuffer(bufs[key].data, dtype=np.uint8).ctypes.data

@@ -5,6 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -251,7 +252,10 @@ class TestSelectedModelReadiness(unittest.TestCase):
     from types import SimpleNamespace
     from openpilot.sunnypilot.accelerators.jetlink import backend
 
-    with mock.patch.object(helpers, 'enabled', return_value=True), \
+    # jetlink.client is in jetlink_repo, which only the device links in as a package
+    stubs = {'jetlink': SimpleNamespace(), 'jetlink.client': SimpleNamespace(EngineMissing=type('EngineMissing', (Exception,), {}))}
+    with mock.patch.dict(sys.modules, stubs), \
+         mock.patch.object(helpers, 'enabled', return_value=True), \
          mock.patch.object(helpers, 'engine_ready_for', return_value=True), \
          mock.patch.object(backend.spec_cache, 'load', return_value=SimpleNamespace(sha256='a' * 64)), \
          mock.patch.object(helpers, 'selected_model', return_value={'oid': 'b' * 64}) as selected:

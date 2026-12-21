@@ -295,7 +295,7 @@ class JoiningTest(unittest.TestCase):
       reset.assert_called_once()
       return run(*args)
 
-    self.small.run = small_run
+    self.enterContext(mock.patch.object(self.small, 'run', small_run))
     self.assertEqual(self._run(s), {'from': 'small'})
     self.assertTrue(entered.wait(1))
     self.assertFalse(release.is_set())
@@ -312,7 +312,7 @@ class JoiningTest(unittest.TestCase):
       self.progress.clear_progress.assert_not_called()
       return run(*args)
 
-    self.big.run = inspect
+    self.enterContext(mock.patch.object(self.big, 'run', inspect))
     self.assertEqual(self._run(s), {'from': 'big'})
     self.assertFalse(s._loading)
     self.progress.clear_progress.assert_called_once()
@@ -493,7 +493,7 @@ class ContractTest(unittest.TestCase):
     # \b keeps small_model/big_model/sm out of it.
     names = set(re.findall(r'\bmodel\.([a-zA-Z_][a-zA-Z0-9_]*)', text))
     names |= set(re.findall(r'\bm\.([a-zA-Z_][a-zA-Z0-9_]*)', text))
-    self.assertIn('warmup', names, "modeld stopped calling warmup; check this test still finds the right names")
+    assert 'warmup' in names, "modeld stopped calling warmup; check this test still finds the right names"
     missing = sorted(n for n in names if not hasattr(JoiningModelState, n))
     self.assertEqual(missing, [], f"JoiningModelState is missing {missing}, which modeld calls on it")
 

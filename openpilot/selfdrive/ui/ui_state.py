@@ -233,8 +233,9 @@ class UIState(UIStateSP):
       self._started_prev = self.started
 
   def _update_chestnut_state(self) -> None:
-    if self.accelerator_view is not None:
-      self.chestnut_state = self._accelerator_state()
+    view = self.accelerator_view
+    if view is not None:
+      self.chestnut_state = self._accelerator_state(view)
       return
 
     detected = self.sm["deviceState"].chestnutPresent

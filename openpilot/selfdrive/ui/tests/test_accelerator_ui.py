@@ -9,31 +9,43 @@ See the LICENSE.md file in the root directory for more details.
 # models panel's link toggle and accelerator picker.
 
 import os
+import signal
 from contextlib import ExitStack
 from unittest import mock
 
-import pytest
+from openpilot.common.test import OpenpilotTestCase
 
 os.environ["BIG"] = "0"
 os.environ.setdefault("SCALE", "1")
 
 
-@pytest.fixture(scope="module")
-def gui():
-  """Hidden raylib window + isolated params dir. Widgets need textures, so a window is required."""
-  import pyray as rl
+_window = ExitStack()
+
+
+def setUpModule():
+  """Hidden raylib window + isolated params dir for the module. Widgets need textures, so a window is required."""
+  import raylib_nb as rl
   from openpilot.common.prefix import OpenpilotPrefix
 
-  with OpenpilotPrefix():
-    rl.set_config_flags(rl.FLAG_WINDOW_HIDDEN)
-    from openpilot.system.ui.lib.application import gui_app
-    gui_app.init_window("test_accelerator_ui", fps=30)
-    yield gui_app
-    gui_app.close()
+  _window.enter_context(OpenpilotPrefix())
+  # init_window's SIGINT/SIGTERM handlers only request a close. Left in the
+  # runner's worker, a process it forks later survives terminate(), and the
+  # worker's exit waits on it for good
+  for sig in (signal.SIGINT, signal.SIGTERM):
+    previous = signal.getsignal(sig)
+    if previous is not None:
+      _window.callback(signal.signal, sig, previous)
+  rl.set_config_flags(rl.ConfigFlags.FLAG_WINDOW_HIDDEN)
+  from openpilot.system.ui.lib.application import gui_app
+  gui_app.init_window("test_accelerator_ui", fps=30)
+  _window.callback(gui_app.close)
 
 
-@pytest.fixture
-def params(gui):
+def tearDownModule():
+  _window.close()
+
+
+def params():
   from openpilot.common.params import Params
   from openpilot.selfdrive.ui.ui_state import ui_state
 
@@ -69,19 +81,19 @@ class FakeSM:
     return type("M", (), {"big": self.big})()
 
 
-class TestUIStateAcceleratorView:
+class TestUIStateAcceleratorView(OpenpilotTestCase):
   @staticmethod
   def _with(sm, started=False):
     from openpilot.selfdrive.ui.ui_state import ui_state
-    saved = ui_state.sm, ui_state.started, ui_state.started_frame, ui_state.accelerator_view, ui_state.chestnut_present
-    ui_state.sm, ui_state.started, ui_state.started_frame = sm, started, 0
+    saved = ui_state.sm, ui_state.started, ui_state._started_frame, ui_state.accelerator_view, ui_state.chestnut_present
+    ui_state.sm, ui_state.started, ui_state._started_frame = sm, started, 0
     ui_state.chestnut_present = sm.board
     return saved
 
   @staticmethod
   def _restore(saved):
     from openpilot.selfdrive.ui.ui_state import ui_state
-    ui_state.sm, ui_state.started, ui_state.started_frame, ui_state.accelerator_view, ui_state.chestnut_present = saved
+    ui_state.sm, ui_state.started, ui_state._started_frame, ui_state.accelerator_view, ui_state.chestnut_present = saved
 
   def test_a_fitted_chestnut_never_asks_the_accelerator(self, params):
     """A board present is upstream's path byte for byte: no view, and nothing in the
@@ -161,10 +173,10 @@ class TestUIStateAcceleratorView:
       ui_state._update_chestnut_state()
       assert ui_state.chestnut_state == ChestnutState.DISCONNECTED
 
-      ui_state.sm = FakeSM(board=False, big=True, alive=True, recv=1, state='running')
-      with accelerator(present=True, ready=True, stock=True):
-        ui_state.update_params()
-      ui_state._update_chestnut_state()
+      with mock.patch.object(ui_state, 'sm', FakeSM(board=False, big=True, alive=True, recv=1, state='running')):
+        with accelerator(present=True, ready=True, stock=True):
+          ui_state.update_params()
+        ui_state._update_chestnut_state()
       assert ui_state.chestnut_state == ChestnutState.ACTIVE
     finally:
       self._restore(saved)
@@ -177,12 +189,13 @@ class TestUIStateAcceleratorView:
       UIStateSP.update(ui_state)
       with accelerator(present=True):
         ui_state.update_params()
-      assert ui_state.accelerator_view.state == 'joining'
+      view = ui_state.accelerator_view
+      assert view is not None and view.state == 'joining'
     finally:
       self._restore(saved)
 
 
-class TestTiciModelsPanel:
+class TestTiciModelsPanel(OpenpilotTestCase):
   CHOICES = [{'name': 'Cinque Terre', 'selected': True, 'cached': True},
              {'name': 'Lebowski', 'selected': False, 'cached': False}]
 
@@ -267,7 +280,7 @@ class TestTiciModelsPanel:
       ui_state.accelerator_view, ui_state.chestnut_present = saved
 
   def test_panel_renders(self, params):
-    import pyray as rl
+    import raylib_nb as rl
     with accelerator(present=True, choices=self.CHOICES):
       layout = self._layout()
       layout.render(rl.Rectangle(0, 0, 800, 600))

@@ -1,9 +1,10 @@
 # The comma-side warp JIT, as a build product.
 #
-# jetlink runs `warp` on the comma and `run_policy` on the Jetson, and upstream
-# no longer ships a standalone warp JIT (#38684 fused warp and policy). Built
-# here like dm_warp_*.pkl in modeld/SConscript: launch_chffrplus.sh runs
-# build.py before manager, so a tinygrad bump has a fresh warp before ignition.
+# jetlink runs `warp` on the comma and `run_policy` on the Jetson. modeld's
+# driving_warp_*.pkl takes both frames as one input, and jetlink binds each
+# camera buffer on its own. Built here like dm_warp_*.pkl in modeld/SConscript:
+# launch_chffrplus.sh runs build.py before manager, so a tinygrad bump has a
+# fresh warp before ignition.
 # Building it in modeld or jetlinkd instead loses the ~9 s compile to ignition
 # and costs a drive on the small model.
 import glob
@@ -46,10 +47,10 @@ if arch == 'comma_arm64' and jetlink_installed():
   tinygrad_files = ["#" + x for x in glob.glob(env.Dir("#tinygrad_repo").relpath + "/**",
                                                recursive=True, root_dir=basedir)
                     if 'pycache' not in x and os.path.isfile(os.path.join(basedir, x))]
+  # tinygrad_files covers examples/openpilot/compile_warp.py, where make_frame_prepare lives
   script_files = [
     File(f"{jetlink_dir}/compile_warp.py"),
-    File(f"{jetlink_dir}/warp_cache.py"),                    # make_warp's caller, and the capture itself
-    File("#openpilot/selfdrive/modeld/compile_modeld.py"),   # make_warp
+    File(f"{jetlink_dir}/warp_cache.py"),                    # make_warp, and the capture itself
     File("#openpilot/system/camerad/cameras/nv12_info.py"),  # the frame layout the graph indexes
   ]
 

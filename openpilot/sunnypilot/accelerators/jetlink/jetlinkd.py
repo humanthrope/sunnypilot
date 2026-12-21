@@ -129,7 +129,7 @@ def restore_vm_tuning() -> None:
       if key not in prev:
         continue
       ratio = VM_RATIO_KEYS.get(key)
-      if str(prev[key]) == '0' and ratio in prev:
+      if str(prev[key]) == '0' and ratio is not None and ratio in prev:
         # the kernel drops a 0 written to a *_bytes key; the ratio key is the
         # way back to ratio mode
         values[ratio] = str(prev[ratio])
@@ -282,9 +282,9 @@ class Jetlinkd:
     # still import. Same as backend._open_link
     from jetlink.client import EngineMissing
 
-    entry = helpers.selected_model()
-    sha256 = (entry or {}).get('oid')
-    nbytes = (entry or {}).get('size')
+    entry = helpers.selected_model() or {}
+    sha256 = entry.get('oid')
+    nbytes = entry.get('size')
     if not sha256 or not nbytes:
       # nothing selected, or an entry with no identity; not an error
       helpers.set_engine_ready(None)
@@ -305,12 +305,15 @@ class Jetlinkd:
                      entry.get('name', sha256[:16]), nbytes >> 20, sha256[:16])
     accelerators.report_progress('connect', 0.0, 'talking to the jetson')
 
-    hello = self.client.hello(timeout=10.0)
+    client = self.client
+    if client is None:
+      raise RuntimeError("provisioning needs the link open")
+    hello = client.hello(timeout=10.0)
     Params().put('JetlinkCachedModels', hello.get('cached_models', []))
     cloudlog.warning("jetlink: server %s trt %s", hello.get('device'), hello.get('trt_version'))
     # ask without the file first: the server answers from the sha alone when it
     # has the model, which is every poll of a parked car
-    ask = functools.partial(self.client.ensure_engine, sha256, nbytes,
+    ask = functools.partial(client.ensure_engine, sha256, nbytes,
                             progress=self._report_with_eta,
                             build_timeout=1800.0, should_stop=lambda: self.stop)
     try:
@@ -394,14 +397,15 @@ class Jetlinkd:
     try:
       if self.dormant:
         self.wake()
-      if not self.open_link():
+      client = self.client if self.open_link() else None
+      if client is None:
         raise RuntimeError("could not present the gadget")
       deadline = time.monotonic() + WAKE_TIMEOUT
       while not helpers.host_attached():
         if self.stop or time.monotonic() > deadline:
           raise TimeoutError(f"no jetson attached within {WAKE_TIMEOUT:.0f} s")
         time.sleep(0.25)
-      resp = self.client.shutdown(reason, timeout=5.0)
+      resp = client.shutdown(reason, timeout=5.0)
       cloudlog.warning("jetlink: jetson answered the shutdown request: %s", resp)
     except Exception:
       cloudlog.exception("jetlink: could not shut the jetson down")

@@ -26,6 +26,8 @@ class TestBigModelReady(unittest.TestCase):
     sd.events_sp = EventsSP()
     sd.accelerator_events = AcceleratorEvents()
     sd.params = Mock()
+    # selfdrived reads these two params on its params thread and caches them
+    sd.chestnut_loading, sd.chestnut_active = False, None
     sd.big_model_loading = sd.big_model_active = sd.big_model_failed = sd.big_model_running = False
     sd.big_model_ready_t = 0.
     sd.enabled = False
@@ -35,8 +37,7 @@ class TestBigModelReady(unittest.TestCase):
 
   def step(self, loading, active=None, big=False, alive=True):
     sd = self.sd
-    sd.params.get_bool.return_value = loading
-    sd.params.get.return_value = active
+    sd.chestnut_loading, sd.chestnut_active = loading, active
     sd.sm.alive['modelV2'] = alive
     sd.sm['modelV2'].big = big
     sd.update_events(SimpleNamespace())

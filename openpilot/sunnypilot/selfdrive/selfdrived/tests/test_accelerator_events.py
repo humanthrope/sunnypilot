@@ -10,6 +10,7 @@ from openpilot.selfdrive.selfdrived.selfdrived import SelfdriveD
 from openpilot.selfdrive.selfdrived.state import SOFT_DISABLE_TIME, State, StateMachine
 from openpilot.sunnypilot.selfdrive.selfdrived.accelerator_events import AcceleratorEvents
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EVENTS_SP, EventsSP
+from openpilot.sunnypilot.selfdrive.selfdrived.events_base import Alert
 
 EventNameSP = custom.OnroadEventSP.EventName
 
@@ -96,7 +97,9 @@ class TestAcceleratorEvents(unittest.TestCase):
   def test_link_lost_is_a_soft_disable_that_does_not_ask_for_a_restart(self):
     alerts = EVENTS_SP[EventNameSP.bigModelLinkLost]
     self.assertEqual(set(alerts), {ET.SOFT_DISABLE, ET.PERMANENT})
-    self.assertEqual(alerts[ET.PERMANENT].alert_text_2, 'Small model is driving,\nreconnecting if it comes back')
+    alert = alerts[ET.PERMANENT]
+    assert isinstance(alert, Alert)
+    self.assertEqual(alert.alert_text_2, 'Small model is driving,\nreconnecting if it comes back')
 
 
 class TestNativeTracesWithAdapter(unittest.TestCase):
@@ -117,6 +120,8 @@ class TestNativeTracesWithAdapter(unittest.TestCase):
     sd.events_sp = EventsSP()
     sd.accelerator_events = AcceleratorEvents()
     sd.params = Mock()
+    # selfdrived reads these two params on its params thread and caches them
+    sd.chestnut_loading, sd.chestnut_active = False, None
     sd.big_model_loading = sd.big_model_active = sd.big_model_failed = sd.big_model_running = False
     sd.big_model_ready_t = 0.
     sd.enabled = True
@@ -126,8 +131,7 @@ class TestNativeTracesWithAdapter(unittest.TestCase):
 
   def step(self, loading, active=None, big=False, alive=True):
     sd = self.sd
-    sd.params.get_bool.return_value = loading
-    sd.params.get.return_value = active
+    sd.chestnut_loading, sd.chestnut_active = loading, active
     sd.sm.alive['modelV2'] = alive
     sd.sm['modelV2'].big = big
     sd.update_events(SimpleNamespace())

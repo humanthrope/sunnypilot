@@ -30,6 +30,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from typing import Any
 
 import openpilot.cereal.messaging as messaging
 from openpilot.sunnypilot import accelerators
@@ -97,10 +98,10 @@ class JoiningModelState:
 
     # handed over by the joining thread, consumed by the first frame that finds
     # it safe to swap. Only ever assigned under the lock
-    self._joined: tuple[object, object] | None = None
+    self._joined: tuple[Any, Any] | None = None  # (client, spec) from the injected connect
     # kept true during a keepalive ping, which temporarily takes _joined
     self._available = False
-    self._retired = None
+    self._retired: Any = None
     self._lock = threading.Lock()
     self._rejoin = threading.Event()
     self._rejoin.set()

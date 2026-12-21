@@ -114,14 +114,14 @@ class TestLoadValidation(WarpCacheTest):
     self.write(body=pickle.dumps(FakeJit([0, 1, 2, 3])))
     with self.assertRaises(RuntimeError) as e:
       warp_cache.load_warp(*GEOM)
-    self.assertIn('call_warp passes', str(e.exception))
+    assert 'call_warp passes' in str(e.exception)
 
   def test_an_uncaptured_jit_is_refused(self):
     # Pickled before TinyJit captured: loads fine, computes nothing.
     self.write(body=pickle.dumps(FakeJit(None)))
     with self.assertRaises(RuntimeError) as e:
       warp_cache.load_warp(*GEOM)
-    self.assertIn('computes nothing', str(e.exception))
+    assert 'computes nothing' in str(e.exception)
 
 
 class TestEnsure(WarpCacheTest):
@@ -168,10 +168,8 @@ class TestInitDevice(unittest.TestCase):
 
   def setUp(self):
     self.pool = mock.Mock(name='get_worker_pool')
-    worker = types.ModuleType('tinygrad.engine.worker')
-    worker.get_worker_pool = self.pool
     modules = {'tinygrad': mock.MagicMock(), 'tinygrad.tensor': mock.MagicMock(),
-               'tinygrad.engine': mock.MagicMock(), 'tinygrad.engine.worker': worker}
+               'tinygrad.engine': mock.MagicMock(), 'tinygrad.engine.worker': types.SimpleNamespace(get_worker_pool=self.pool)}
     patcher = mock.patch.dict(sys.modules, modules)
     patcher.start()
     self.addCleanup(patcher.stop)

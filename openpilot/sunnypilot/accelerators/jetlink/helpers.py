@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import time
 from pathlib import Path
 
@@ -261,7 +260,7 @@ def _artifact_names(bundle) -> list[str]:
 
 
 def active_model_path() -> Path | None:
-  """Path to the selected large model's ONNX, materialising chunks if needed.
+  """Path to the selected large model's ONNX.
 
   No bundle selected is the normal case: no model-manager bundle ships an
   ONNX, so a Jetson runs the model from models.json. None means no large
@@ -273,10 +272,6 @@ def active_model_path() -> Path | None:
     plain = root / name
     if plain.is_file() and plain.stat().st_size > 1_000_000:
       return plain
-    # chunked download: reassemble once, next to the chunks
-    manifest = root / f'{name}.chunkmanifest'
-    if manifest.is_file():
-      return _materialise(root / name)
   return shipped_model_path()
 
 
@@ -340,23 +335,8 @@ def shipped_model_path() -> Path | None:
   return None
 
 
-def _materialise(path: Path) -> Path | None:
-  from openpilot.common.file_chunker import open_file_chunked
-  out = path.with_name(path.name + UNCHUNKED_SUFFIX)
-  if out.is_file() and out.stat().st_size > 1_000_000:
-    return out
-  free = shutil.disk_usage(path.parent).free
-  try:
-    with open_file_chunked(str(path)) as src, open(out, 'wb') as dst:
-      shutil.copyfileobj(src, dst, length=4 << 20)
-  except Exception:
-    cloudlog.exception("jetlink: could not reassemble %s (%d MB free)", path.name, free >> 20)
-    out.unlink(missing_ok=True)
-    return None
-  return out
-
-
 def cleanup_unchunked(keep: Path | None = None) -> None:
+  # model downloads are no longer chunked (#38941); this only clears reassembled copies left from before
   root = Path(Paths.model_root())
   for p in root.glob(f'*{UNCHUNKED_SUFFIX}'):
     if keep is None or p != keep:

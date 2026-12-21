@@ -61,12 +61,12 @@ class TestLocalizerAlerts(OpenpilotTestCase):
   def setup_method(self):
     self.sd = SelfdriveD.__new__(SelfdriveD)
     self.sd.params = Params()
-    self.sd.sm = FakeSubMaster()
+    self.sd.sm = FakeSubMaster()  # ty: ignore[invalid-assignment]
     self.sd.events = Events()
     self.sd.events_sp = EventsSP()
     self.sd.accelerator_events = AcceleratorEvents()
     self.sd.CP = car.CarParams.new_message()
-    self.sd.rk = FakeRatekeeper()
+    self.sd.rk = FakeRatekeeper()  # ty: ignore[invalid-assignment]
     self.sd.pose_calibrator = PoseCalibrator()
     self.sd.calibrated_pose = None
     self.sd.excessive_actuation_check = ExcessiveActuationCheck()
@@ -74,6 +74,8 @@ class TestLocalizerAlerts(OpenpilotTestCase):
     self.sd.initialized = True
     self.sd.enabled = False
     self.sd.startup_event = None
+    self.sd.chestnut_loading = False
+    self.sd.chestnut_active = None
     self.sd.big_model_loading = False
     self.sd.big_model_active = False
     self.sd.big_model_failed = False
@@ -95,9 +97,8 @@ class TestLocalizerAlerts(OpenpilotTestCase):
     self.sd.last_steering_pressed_frame = 0
     self.sd.gps_location_service = 'gpsLocationExternal'
     self.sd.distance_traveled = 0
-    self.sd.experimental_mode = False
     self.sd.is_metric = False
-    self.sd.icbm = FakeIcbm()
+    self.sd.icbm = FakeIcbm()  # ty: ignore[invalid-assignment]
 
     # calibrated, so only the seen guard keeps paramsdTemporaryError away
     self.sd.sm['extrinsicsCalibration'].calStatus = log.ExtrinsicsCalibration.Status.calibrated

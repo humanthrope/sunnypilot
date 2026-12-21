@@ -6,8 +6,8 @@ See the LICENSE.md file in the root directory for more details.
 
 The comma-side warp JIT: what builds it, and what loads it.
 
-The warp stays on the comma (see model_state), and upstream's fused run_model
-JIT (#38684) has no warp to borrow, so compile_modeld.make_warp is JIT-compiled
+The warp stays on the comma (see model_state). modeld's own warp JIT takes both
+frames as one input, so this one is built from tinygrad's make_frame_prepare
 as a scons target; see accelerators/SConscript. Not in modeld, where the ~9 s
 compile would hold back the first frame on every ignition, and not in jetlinkd,
 which only runs offroad and can lose the compile to ignition.
@@ -19,8 +19,10 @@ and the car.
 from __future__ import annotations
 
 import pickle
+import sys
 from pathlib import Path
 
+from openpilot.common.basedir import BASEDIR
 from openpilot.common.swaglog import cloudlog
 
 # in the source tree, next to upstream's dm_warp_*.pkl and under the *.pkl
@@ -31,6 +33,41 @@ CACHE_DIR = Path(__file__).resolve().with_name('models')
 
 # what TinyJit records for the keyword call in call_warp: sorted(kwargs)
 WARP_INPUT_NAMES = ['big_frame', 'big_tfm', 'frame', 'tfm']
+
+
+def frame_prepare_module():
+  """tinygrad's examples/openpilot/compile_warp.py, which has NV12Frame and make_frame_prepare.
+
+  Upstream moved the warp there from compile_modeld (#38922). It imports
+  examples as a top-level package, so tinygrad_repo has to be on sys.path.
+  The device's PYTHONPATH is only the openpilot root.
+  """
+  tinygrad_repo = str(Path(BASEDIR) / 'tinygrad_repo')
+  if tinygrad_repo not in sys.path:
+    sys.path.append(tinygrad_repo)
+  from examples.openpilot import compile_warp
+  return compile_warp
+
+
+def make_warp(nv12, model_w: int, model_h: int):
+  """Both frames through make_frame_prepare, road then wide: (2, 6, model_h / 2, model_w / 2)."""
+  from tinygrad.device import Device
+  from tinygrad.tensor import Tensor
+
+  frame_prepare = frame_prepare_module().make_frame_prepare(nv12, model_w, model_h)
+
+  def warp(tfm, big_tfm, frame, big_frame):
+    tfm = tfm.to(Device.DEFAULT)
+    big_tfm = big_tfm.to(Device.DEFAULT)
+    frame = frame.to(Device.DEFAULT)
+    big_frame = big_frame.to(Device.DEFAULT)
+    Tensor.realize(tfm, big_tfm, frame, big_frame)
+
+    warped_frame = frame_prepare(frame, tfm).unsqueeze(0)
+    warped_big_frame = frame_prepare(big_frame, big_tfm).unsqueeze(0)
+    return Tensor.cat(warped_frame, warped_big_frame)
+
+  return warp
 
 
 def call_warp(warp, tfm, big_tfm, frame, big_frame):
@@ -46,7 +83,7 @@ def call_warp(warp, tfm, big_tfm, frame, big_frame):
 def init_device() -> None:
   """Bring the GPU up now, on the caller's thread.
 
-  tinygrad initialises the device on its first kernel run and spawns a libusb
+  tinygrad initializes the device on its first kernel run and spawns a libusb
   event thread doing it. A thread created after config_realtime_process(7, 54)
   inherits SCHED_FIFO 54 and the core-7 pin and preempts the frame loop; that
   cost 5% of frames once. Failure is not a reason to refuse the accelerator.
@@ -122,10 +159,9 @@ def compile_warp(cam_w: int, cam_h: int, model_w: int, model_h: int, out: Path |
   from tinygrad.engine.jit import TinyJit
   from tinygrad.tensor import Tensor
 
-  from openpilot.selfdrive.modeld.compile_modeld import NV12Frame, make_warp
   from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
-  nv12 = NV12Frame(cam_w, cam_h, *get_nv12_info(cam_w, cam_h))
+  nv12 = frame_prepare_module().NV12Frame(cam_w, cam_h, *get_nv12_info(cam_w, cam_h))
   warp_jit = TinyJit(make_warp(nv12, model_w, model_h), prune=True)
 
   # one set of input tensors: TinyJit captures against the buffers it is

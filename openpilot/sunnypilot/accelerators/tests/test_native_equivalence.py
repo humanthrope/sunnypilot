@@ -12,20 +12,23 @@ modeld.py rather than importing it (that costs tinygrad, usb1 and a vision
 stream) and runs the decide, load and status-publisher statements verbatim
 under fakes.
 
-Two calls that must not happen: a fitted board with PCIe trained asks
-accelerators nothing, because `not CHESTNUT` is the first term; no board and
-the link off stops at ready(), so prepare() never opens a link. The rest pins
+Two calls that must not happen: a fitted board asks accelerators nothing,
+because `not CHESTNUT` is the first term, even when its load fails; no board
+and the link off stops at ready(), so prepare() never opens a link. The rest pins
 the footprint: chestnut statements are develop's byte for byte, and the module
 is reachable from four call sites in five hunks.
 """
 import ast
 import subprocess
+import sys
 import textwrap
 import threading
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
+from unittest import mock
 
 from openpilot.common.params import Params
 from openpilot.sunnypilot import accelerators
@@ -124,27 +127,6 @@ class FakeParams:
     self.store.pop(key, None)
 
 
-class FakeMessaging:
-  """One chestnutState and then silence, which is the poller wait's fast path."""
-
-  def __init__(self):
-    self.polled = 0
-
-  # Capitalised because messaging's is.
-  def Poller(self):
-    return self
-
-  def poll(self, timeout_ms):
-    self.polled += 1
-    return [object()] if self.polled == 1 else []
-
-  def sub_sock(self, name, poller=None, conflate=False):
-    return object()
-
-  def recv_one_or_none(self, sock):
-    return SimpleNamespace(valid=True, chestnutState=object())
-
-
 class FakeModelState:
   def __init__(self, cam_w, cam_h, chestnut):
     self.chestnut = chestnut
@@ -160,7 +142,7 @@ class ModeldSeam:
     self.src = MODELD.read_text()
     self.body = _parse(self.src)
 
-    decide_start = _index(self.body, lambda s: _assigns(s, 'chestnut_available'), 'the chestnut_available assignment')
+    decide_start = _index(self.body, lambda s: _assigns(s, 'CHESTNUT'), 'the CHESTNUT assignment')
     self.decide_end = _index(self.body, lambda s: _assigns(s, 'JETLINK'), 'the JETLINK assignment')
     self.decide = _run(self.src, self.body[decide_start:self.decide_end + 1])
 
@@ -177,38 +159,42 @@ class ModeldSeam:
                            and isinstance(s.value.func, ast.Name) and s.value.func.id == 'config_realtime_process',
                            'the config_realtime_process call')
 
-  def decide_and_load(self, accel, present: bool, compiled: bool, trained: bool) -> dict:
+  def decide_and_load(self, accel, present: bool, compiled: bool, loads: bool = True) -> dict:
     """Run the three blocks in order, exactly as main() does, and hand back its locals."""
-    env: dict[str, str] = {}
-    scope = {
+    def wait_for_chestnut():
+      if not loads:
+        raise RuntimeError("the board never came up")
+
+    # the decision sets the AMD device's wait when a board is fitted
+    amd = SimpleNamespace(wait_timeout_ms=None)
+    scope: dict[str, Any] = {
       'chestnut_present': lambda: present,
       'chestnut_compiled': lambda: compiled,
-      'chestnut_ready': lambda state: trained,
-      'messaging': FakeMessaging(),
-      # A short deadline: a board that never trains would otherwise wait out
-      # deviceState's real period for a message the fake stops sending.
-      'SERVICE_LIST': {'deviceState': SimpleNamespace(frequency=20)},
+      'cable_connected': lambda: present,
+      'usb_host_connected': lambda: False,
+      'wait_for_chestnut': wait_for_chestnut,
       'time': time,
       'threading': threading,
-      'os': SimpleNamespace(environ=env),
       'Params': FakeParams,
       'accelerators': accel,
-      'cloudlog': SimpleNamespace(warning=lambda *a, **k: None, exception=lambda *a, **k: None),
+      'cloudlog': SimpleNamespace(warning=lambda *a, **k: None, error=lambda *a, **k: None, exception=lambda *a, **k: None),
       'ModelState': FakeModelState,
-      'ChestnutState': lambda pm, chestnut: SimpleNamespace(send=lambda *a: None, big=chestnut),
+      'ChestnutGpuState': lambda pm, chestnut: SimpleNamespace(send=lambda *a: None, big=chestnut),
       'BIG_MODEL_TIMEOUT': 5,
-      'vipc_client_main': SimpleNamespace(width=1928, height=1208),
+      'cam_w': 1928,
+      'cam_h': 1208,
       'pm': object(),
     }
-    for block in (self.decide, self.load, self.publish):
-      # in a function: the chestnut load declares `nonlocal big_model`. What
-      # each block binds becomes a global for the next, which is how JETLINK
-      # reaches the load
-      wrapped = 'def _block():\n' + textwrap.indent(block, '  ') + '\n  return locals()\n'
-      # exec of modeld's own source is the point of this file.
-      exec(compile(wrapped, str(MODELD), 'exec'), scope)
-      scope.update(scope.pop('_block')())
-    scope['environ'] = env
+    with mock.patch.dict(sys.modules, {'tinygrad.runtime.ops_amd': SimpleNamespace(AMDDevice=amd)}):
+      for block in (self.decide, self.load, self.publish):
+        # in a function: the chestnut load declares `nonlocal big_model`. What
+        # each block binds becomes a global for the next, which is how JETLINK
+        # reaches the load
+        wrapped = 'def _block():\n' + textwrap.indent(block, '  ') + '\n  return locals()\n'
+        # exec of modeld's own source is the point of this file.
+        exec(compile(wrapped, str(MODELD), 'exec'), scope)
+        scope.update(scope.pop('_block')())
+    scope['amd'] = amd
     return scope
 
 
@@ -219,18 +205,30 @@ class NativeEquivalence(unittest.TestCase):
   def setUpClass(cls):
     cls.seam = ModeldSeam()
 
-  def test_a_trained_chestnut_never_asks_the_accelerator_module(self):
+  def test_a_fitted_chestnut_never_asks_the_accelerator_module(self):
     accel = FakeAccelerators()
-    scope = self.seam.decide_and_load(accel, present=True, compiled=True, trained=True)
+    scope = self.seam.decide_and_load(accel, present=True, compiled=True)
 
     self.assertTrue(scope['CHESTNUT'])
     self.assertFalse(scope['JETLINK'])
     # not "prepare was not called": nothing was, because `not CHESTNUT` is
     # the first term
     self.assertEqual(accel.calls, [], "a fitted chestnut asked the accelerator module something")
-    self.assertEqual(scope['environ'].get('HCQDEV_WAIT_TIMEOUT_MS'), '3000')
+    self.assertEqual(scope['amd'].wait_timeout_ms, 3000)
     self.assertTrue(scope['model'].chestnut)
     self.assertIsNotNone(scope['chestnut_state'])
+
+  def test_a_chestnut_load_that_fails_retries_without_asking(self):
+    # the board's own retry: an onroad cycle, with the small model until then
+    accel = FakeAccelerators()
+    scope = self.seam.decide_and_load(accel, present=True, compiled=True, loads=False)
+
+    self.assertTrue(scope['CHESTNUT'])
+    self.assertFalse(scope['JETLINK'])
+    self.assertEqual(accel.calls, [], "a failed chestnut load asked the accelerator module something")
+    self.assertFalse(scope['model'].chestnut)
+    self.assertTrue(scope['params'].get_bool('ChestnutRetry'))
+    self.assertTrue(scope['params'].get_bool('OnroadCycleRequested'))
 
   def test_no_board_and_the_link_off_stops_at_ready(self):
     # the real module with the link off: ready() reads one param and nothing
@@ -239,7 +237,7 @@ class NativeEquivalence(unittest.TestCase):
     self.assertFalse(accelerators.ready())
 
     accel = FakeAccelerators(ready=accelerators.ready)
-    scope = self.seam.decide_and_load(accel, present=False, compiled=False, trained=False)
+    scope = self.seam.decide_and_load(accel, present=False, compiled=False)
 
     self.assertFalse(scope['CHESTNUT'])
     self.assertFalse(scope['JETLINK'])
@@ -251,11 +249,11 @@ class NativeEquivalence(unittest.TestCase):
     self.assertFalse(scope['model'].chestnut)
     self.assertIsNone(scope['chestnut_state'])
 
-  def test_a_board_that_never_trains_falls_through_to_the_question(self):
-    # a chestnut device does ask, once, when the board is fitted but PCIe never
-    # trains inside the poller wait: CHESTNUT is false, same as a bare device
+  def test_a_board_without_its_compiled_model_falls_through_to_the_question(self):
+    # a chestnut device does ask, once, when the board is fitted but its model
+    # was never compiled: CHESTNUT is false, same as a bare device
     accel = FakeAccelerators(ready=lambda: False)
-    scope = self.seam.decide_and_load(accel, present=True, compiled=True, trained=False)
+    scope = self.seam.decide_and_load(accel, present=True, compiled=False)
 
     self.assertFalse(scope['CHESTNUT'])
     self.assertFalse(scope['JETLINK'])
@@ -308,7 +306,7 @@ class UpstreamFootprint(unittest.TestCase):
 
   def test_the_chestnut_block_never_mentions_the_accelerator_module(self):
     for stmt in ast.walk(self.tree):
-      if not _tests_name(stmt, 'CHESTNUT'):
+      if not (isinstance(stmt, ast.If) and _tests_name(stmt, 'CHESTNUT')):
         continue
       # body only: the orelse of the load is the `elif JETLINK` hunk.
       names = {n.id for stmt_ in stmt.body for n in ast.walk(stmt_) if isinstance(n, ast.Name)}
@@ -320,8 +318,8 @@ class UpstreamFootprint(unittest.TestCase):
     self._skip_without_baseline(body)
     ours = next((n for n in self.tree.body if isinstance(n, ast.ClassDef) and n.name == 'ChestnutState'), None)
     theirs = next((n for n in ast.parse(self.baseline_src).body if isinstance(n, ast.ClassDef) and n.name == 'ChestnutState'), None)
-    self.assertIsNotNone(ours, "ChestnutState left modeld.py again")
-    self.assertIsNotNone(theirs)
+    assert ours is not None, "ChestnutState left modeld.py again"
+    assert theirs is not None
     self.assertEqual(ast.get_source_segment(self.src, ours), ast.get_source_segment(self.baseline_src, theirs),
                      f"class ChestnutState differs from {BASELINE}")
 

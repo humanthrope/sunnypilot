@@ -38,7 +38,7 @@ class JetlinkStatus:
   def send(self) -> None:
     client = self.client if self.big else None
     telemetry = client.last_state if client is not None else None
-    if not telemetry:
+    if client is None or not telemetry:
       return
     now = time.monotonic()
     if now - self._last_logged < LOG_PERIOD:

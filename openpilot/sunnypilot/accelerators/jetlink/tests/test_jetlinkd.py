@@ -53,21 +53,15 @@ class FakeSpecCache:
 
 def fake_jetlink_spec_module(counter: list):
   """A stand-in for jetlink.spec, which is not importable without the package."""
-  mod = types.ModuleType('jetlink.spec')
-
   def sha256_file(path, *a, **kw):
     counter.append(path)
     return 'deadbeef', 1 << 20
 
-  mod.sha256_file = sha256_file
-
-  client = types.ModuleType('jetlink.client')
-
   class EngineMissing(Exception):
     pass
 
-  client.EngineMissing = EngineMissing
-  return {'jetlink': types.ModuleType('jetlink'), 'jetlink.spec': mod, 'jetlink.client': client}
+  return {'jetlink': types.ModuleType('jetlink'), 'jetlink.spec': types.SimpleNamespace(sha256_file=sha256_file),
+          'jetlink.client': types.SimpleNamespace(EngineMissing=EngineMissing)}
 
 
 def serving_client(spec=None):
@@ -218,7 +212,8 @@ class TestProvisionCost(unittest.TestCase):
     d.client.ensure_engine.assert_called_once()
     kwargs = d.client.ensure_engine.call_args.kwargs
     assert callable(kwargs['should_stop'])
-    assert self.cache.stores == 1 and self.cache.spec.sha256 == 'deadbeef'
+    spec = self.cache.spec
+    assert self.cache.stores == 1 and spec is not None and spec.sha256 == 'deadbeef'
 
   def test_stop_is_polled_through_the_long_wait(self):
     d = jetlinkd.Jetlinkd()
@@ -243,16 +238,22 @@ class TestBackoff(unittest.TestCase):
 
 
 class TestStepOnFailure(unittest.TestCase):
-  def _step(self, d, provision):
+  def _step(self, d, provision) -> mock.Mock:
+    close_link = mock.Mock()
     for p in (mock.patch.object(jetlinkd, 'accelerators', mock.Mock()),
+              # an enabled step tunes the kernel's VM settings, which are the machine's
+              mock.patch.object(jetlinkd, 'apply_vm_tuning'),
               mock.patch.object(jetlinkd.helpers, 'enabled', return_value=True),
               mock.patch.object(jetlinkd.helpers, 'host_attached', return_value=True),
               mock.patch.object(d, 'open_link', return_value=True),
               mock.patch.object(d, 'provision', provision),
-              mock.patch.object(d, 'close_link', mock.Mock())):
+              mock.patch.object(d, 'close_link', close_link),
+              # a fresh daemon would compile a real warp on a thread that outlives the test
+              mock.patch.object(d, 'build_warp')):
       self.addCleanup(p.stop)
       p.start()
     d.step()
+    return close_link
 
   def test_a_timeout_keeps_the_gadget_presented(self):
     # unbinding makes the host re-enumerate; on every retry that was hours of
@@ -260,8 +261,8 @@ class TestStepOnFailure(unittest.TestCase):
     d = jetlinkd.Jetlinkd()
     d.client = object()
     with mock.patch.object(jetlinkd, '_timed_out', return_value=True):
-      self._step(d, mock.Mock(side_effect=RuntimeError('no reply')))
-    assert d.close_link.call_count == 0
+      close_link = self._step(d, mock.Mock(side_effect=RuntimeError('no reply')))
+    assert close_link.call_count == 0
     assert d.failures == 1
     assert d.next_provision > time.monotonic()
 
@@ -269,8 +270,8 @@ class TestStepOnFailure(unittest.TestCase):
     d = jetlinkd.Jetlinkd()
     d.client = object()
     with mock.patch.object(jetlinkd, '_timed_out', return_value=False):
-      self._step(d, mock.Mock(side_effect=RuntimeError('desynced')))
-    assert d.close_link.call_count == 1
+      close_link = self._step(d, mock.Mock(side_effect=RuntimeError('desynced')))
+    assert close_link.call_count == 1
     assert d.failures == 1
 
   def test_a_host_that_arrives_does_not_serve_out_the_old_backoff(self):
@@ -295,8 +296,15 @@ class TestParked(unittest.TestCase):
     self.model.write_bytes(b'x' * 4096)
     st = self.model.stat()
     self.cache.src = (str(self.model), st.st_mtime_ns, st.st_size)
-    for target, new in (('spec_cache', self.cache), ('accelerators', mock.Mock())):
+    self.accelerators = mock.Mock()
+    for target, new in (('spec_cache', self.cache), ('accelerators', self.accelerators)):
       p = mock.patch.object(jetlinkd, target, new)
+      self.addCleanup(p.stop)
+      p.start()
+    # an enabled step tunes the kernel's VM settings, which are the machine's:
+    # it would record them in /dev/shm and write ours with root or sudo
+    for name in ('apply_vm_tuning', 'restore_vm_tuning'):
+      p = mock.patch.object(jetlinkd, name)
       self.addCleanup(p.stop)
       p.start()
     for name, value in (('DORMANT', self.tmp / 'dormant'), ('SHUTDOWN_REQUEST', self.tmp / 'shutdown')):
@@ -434,18 +442,15 @@ class TestTimedOut(unittest.TestCase):
     assert jetlinkd._timed_out(RuntimeError('boom')) is False
 
   def test_it_follows_jetlink_own_distinction(self):
-    base = types.ModuleType('jetlink.transport.base')
-
     class LinkError(IOError):
       pass
 
     class LinkTimeout(LinkError):
       pass
 
-    base.LinkError, base.LinkTimeout = LinkError, LinkTimeout
     mods = {'jetlink': types.ModuleType('jetlink'),
             'jetlink.transport': types.ModuleType('jetlink.transport'),
-            'jetlink.transport.base': base}
+            'jetlink.transport.base': types.SimpleNamespace(LinkError=LinkError, LinkTimeout=LinkTimeout)}
     with mock.patch.dict(sys.modules, mods):
       assert jetlinkd._timed_out(LinkTimeout('no reply in time')) is True
       assert jetlinkd._timed_out(LinkError('stream desynced')) is False
@@ -458,7 +463,7 @@ class TestWarpFallback(TestParked):
   def warp_daemon(self):
     d = self.daemon()
     d.warp_built = False
-    jetlinkd.accelerators.report_progress.reset_mock()
+    self.accelerators.report_progress.reset_mock()
     return d
 
   def test_a_warp_the_build_made_is_left_alone(self):
@@ -469,7 +474,7 @@ class TestWarpFallback(TestParked):
          mock.patch.object(jetlinkd.warp_cache, 'ensure') as ensure:
       d.build_warp()
     ensure.assert_not_called()
-    assert jetlinkd.accelerators.report_progress.call_count == 0
+    assert self.accelerators.report_progress.call_count == 0
     assert d.warp_thread is None
 
   def test_a_missing_warp_is_still_built(self):
@@ -481,7 +486,7 @@ class TestWarpFallback(TestParked):
       d.warp_thread.join(30)
     assert not d.warp_thread.is_alive()
     ensure.assert_called_once()
-    assert jetlinkd.accelerators.report_progress.call_args.args[0] == 'warp'
+    assert self.accelerators.report_progress.call_args.args[0] == 'warp'
 
   def test_it_is_attempted_once_per_run(self):
     d = self.warp_daemon()
@@ -623,8 +628,9 @@ class BuildEtaTest(unittest.TestCase):
     seen = []
     with mock.patch.object(J.helpers, 'selected_model', return_value={'built_seconds': 300}), \
          mock.patch.object(J.accelerators, 'report_progress', lambda *a: seen.append(a)):
-      J.Jetlinkd._report_with_eta(J.Jetlinkd, 'build', 0.0, 'building the engine')
-      J.Jetlinkd._report_with_eta(J.Jetlinkd, 'build', 0.8, 'building the engine')
+      d = J.Jetlinkd()
+      d._report_with_eta('build', 0.0, 'building the engine')
+      d._report_with_eta('build', 0.8, 'building the engine')
     self.assertEqual(seen[0][2], "about 5 min left")
     self.assertEqual(seen[1][2], "about 60s left")
 
@@ -634,7 +640,7 @@ class BuildEtaTest(unittest.TestCase):
     # The upload already counts MB of MB, and a connect has nothing to predict.
     with mock.patch.object(J.helpers, 'selected_model', return_value={'built_seconds': 300}), \
          mock.patch.object(J.accelerators, 'report_progress', lambda *a: seen.append(a)):
-      J.Jetlinkd._report_with_eta(J.Jetlinkd, 'upload', 0.5, '380/766 MB')
+      J.Jetlinkd()._report_with_eta('upload', 0.5, '380/766 MB')
     self.assertEqual(seen[0][2], '380/766 MB')
 
   def test_a_model_with_no_measured_build_time_is_survived(self):
@@ -642,7 +648,7 @@ class BuildEtaTest(unittest.TestCase):
     seen = []
     with mock.patch.object(J.helpers, 'selected_model', return_value={}), \
          mock.patch.object(J.accelerators, 'report_progress', lambda *a: seen.append(a)):
-      J.Jetlinkd._report_with_eta(J.Jetlinkd, 'build', 0.3, 'building the engine')
+      J.Jetlinkd()._report_with_eta('build', 0.3, 'building the engine')
     self.assertEqual(seen[0][2], 'building the engine')
 
 

@@ -65,6 +65,8 @@ def make_selfdrived(chestnut_present: bool, enabled: bool) -> SelfdriveD:
   sd.events_sp = EventsSP()
   sd.accelerator_events = AcceleratorEvents()
   sd.params = Mock()
+  # selfdrived reads these two params on its params thread and caches them
+  sd.chestnut_loading, sd.chestnut_active = False, None
   sd.big_model_loading = sd.big_model_active = sd.big_model_failed = sd.big_model_running = False
   sd.big_model_ready_t = 0.
   sd.enabled = enabled
@@ -74,12 +76,13 @@ def make_selfdrived(chestnut_present: bool, enabled: bool) -> SelfdriveD:
 
 
 class TraceTest(unittest.TestCase):
+  sd: SelfdriveD
+
   def step(self, loading=False, active=None, big=False, alive=True,
            state=AcceleratorState.none, available=False) -> tuple[list[str], list[str]]:
     """One update_events, and everything it raised."""
     sd = self.sd
-    sd.params.get_bool.return_value = loading
-    sd.params.get.return_value = active
+    sd.chestnut_loading, sd.chestnut_active = loading, active
     # modelV2 and modelDataV2SP are published together; the native block reads
     # a board as failed only once a modelV2 it had has gone away
     for service in ('modelV2', 'modelDataV2SP'):

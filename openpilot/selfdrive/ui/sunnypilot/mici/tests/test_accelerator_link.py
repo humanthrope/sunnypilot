@@ -8,29 +8,43 @@ See the LICENSE.md file in the root directory for more details.
 # The models panel's accelerator link, picker and status line, and the home-screen icon state.
 
 import os
+import signal
+from contextlib import ExitStack
+from unittest import mock
 
-import pytest
+from openpilot.common.test import OpenpilotTestCase
 
 os.environ["BIG"] = "0"
 os.environ.setdefault("SCALE", "1")
 
 
-@pytest.fixture(scope="module")
-def gui():
-  """Hidden raylib window + isolated params dir. Widgets need textures, so a window is required."""
-  import pyray as rl
+_window = ExitStack()
+
+
+def setUpModule():
+  """Hidden raylib window + isolated params dir for the module. Widgets need textures, so a window is required."""
+  import raylib_nb as rl
   from openpilot.common.prefix import OpenpilotPrefix
 
-  with OpenpilotPrefix():
-    rl.set_config_flags(rl.FLAG_WINDOW_HIDDEN)
-    from openpilot.system.ui.lib.application import gui_app
-    gui_app.init_window("test_accelerator_link", fps=30)
-    yield gui_app
-    gui_app.close()
+  _window.enter_context(OpenpilotPrefix())
+  # init_window's SIGINT/SIGTERM handlers only request a close. Left in the
+  # runner's worker, a process it forks later survives terminate(), and the
+  # worker's exit waits on it for good
+  for sig in (signal.SIGINT, signal.SIGTERM):
+    previous = signal.getsignal(sig)
+    if previous is not None:
+      _window.callback(signal.signal, sig, previous)
+  rl.set_config_flags(rl.ConfigFlags.FLAG_WINDOW_HIDDEN)
+  from openpilot.system.ui.lib.application import gui_app
+  gui_app.init_window("test_accelerator_link", fps=30)
+  _window.callback(gui_app.close)
 
 
-@pytest.fixture
-def params(gui):
+def tearDownModule():
+  _window.close()
+
+
+def params():
   from openpilot.common.params import Params
   from openpilot.selfdrive.ui.ui_state import ui_state
 
@@ -45,7 +59,7 @@ def params(gui):
 
 def render(widget):
   """Drive one frame through Widget.render, which calls _update_state."""
-  import pyray as rl
+  import raylib_nb as rl
   widget.render(rl.Rectangle(0, 0, 800, 600))
 
 
@@ -63,7 +77,7 @@ def wait_for_param(params, key, timeout=2.0):
   return last
 
 
-class TestAcceleratorProgressRenders:
+class TestAcceleratorProgressRenders(OpenpilotTestCase):
   """The models panel's provisioning line.
 
   Provisioning an accelerator is an upload plus a build, minutes long, and this
@@ -82,10 +96,11 @@ class TestAcceleratorProgressRenders:
     finally:
       ui_state.accelerator_progress = None
 
-  @pytest.mark.parametrize("stage", STAGES)
-  def test_every_stage_gives_a_line(self, params, stage):
-    active, header, info = self._info(stage, 0.42)
-    assert active and header and info
+  def test_every_stage_gives_a_line(self, params, subtests):
+    for stage in self.STAGES:
+      with subtests.test(stage=stage):
+        active, header, info = self._info(stage, 0.42)
+        assert active and header and info
 
   def test_a_percentage_is_shown_while_working(self, params):
     _, _, info = self._info('download', 0.42)
@@ -119,24 +134,25 @@ class TestAcceleratorProgressRenders:
     ui_state.accelerator_progress = None
     assert ready == models_layout._model_info()
 
-  @pytest.mark.parametrize("stage", STAGES)
-  def test_the_panel_draws_with_progress_set(self, params, stage):
+  def test_the_panel_draws_with_progress_set(self, params, subtests):
     from openpilot.selfdrive.ui.ui_state import ui_state
     from openpilot.selfdrive.ui.sunnypilot.mici.layouts.models import ModelsLayoutMici
 
-    ui_state.accelerator_progress = {'stage': stage, 'frac': 0.5, 'msg': ''}
-    try:
-      layout = ModelsLayoutMici()
-      render(layout)
-      render(layout)
-      for item in layout._scroller.items:
-        render(item)
-      render(layout.current_model_info)
-    finally:
-      ui_state.accelerator_progress = None
+    for stage in self.STAGES:
+      with subtests.test(stage=stage):
+        ui_state.accelerator_progress = {'stage': stage, 'frac': 0.5, 'msg': ''}
+        try:
+          layout = ModelsLayoutMici()
+          render(layout)
+          render(layout)
+          for item in layout._scroller.items:
+            render(item)
+          render(layout.current_model_info)
+        finally:
+          ui_state.accelerator_progress = None
 
 
-class TestAcceleratorIconState:
+class TestAcceleratorIconState(OpenpilotTestCase):
   """The home screen and sidebar draw ui_state.chestnut_state. For a backend
   the comma is the USB gadget for, the state has to come from the accelerator
   view and the progress param, not from a USB id the comma will never enumerate.
@@ -161,14 +177,10 @@ class TestAcceleratorIconState:
 
   def _state(self, view, sm=None, started=False):
     from openpilot.selfdrive.ui.ui_state import ui_state
-    saved = ui_state.sm, ui_state.started, ui_state.started_frame, ui_state.accelerator_view
-    ui_state.sm, ui_state.started, ui_state.started_frame = sm or self.FakeSM(), started, 0
-    ui_state.accelerator_view = view
-    try:
+    with mock.patch.object(ui_state, 'sm', sm or self.FakeSM()), mock.patch.object(ui_state, 'started', started), \
+         mock.patch.object(ui_state, '_started_frame', 0), mock.patch.object(ui_state, 'accelerator_view', view):
       ui_state._update_chestnut_state()
       return ui_state.chestnut_state
-    finally:
-      ui_state.sm, ui_state.started, ui_state.started_frame, ui_state.accelerator_view = saved
 
   def test_offroad_states(self, params):
     from openpilot.selfdrive.ui.ui_state import ChestnutState
@@ -201,7 +213,7 @@ class TestAcceleratorIconState:
     assert self._state(self._view(ready=True, state='unavailable'), big, started=True) == ChestnutState.ACTIVE
 
 
-class TestAcceleratorModelSelection:
+class TestAcceleratorModelSelection(OpenpilotTestCase):
   def test_selection_does_not_write_model_manager_slots(self, params):
     from unittest import mock
     from openpilot.selfdrive.ui.sunnypilot.mici.layouts.models import ModelsLayoutMici
@@ -231,7 +243,7 @@ class TestAcceleratorModelSelection:
     from unittest import mock
     from openpilot.selfdrive.ui import ui_state as module
     stack = ExitStack()
-    stack.enter_context(mock.patch.object(module, 'read_int', return_value=1))
+    stack.enter_context(mock.patch.object(module, 'cable_connected', return_value=True))
     stack.enter_context(mock.patch.object(module, 'get_usb_state', return_value=[]))
     stack.enter_context(mock.patch("openpilot.sunnypilot.accelerators.present", return_value=present))
     return stack
@@ -275,7 +287,7 @@ class TestAcceleratorModelSelection:
       ui_state.usb_connected, ui_state.usb_connected_ts, ui_state.usb_unknown, ui_state.accelerator_view = saved
 
 
-class TestAcceleratorLinkToggle:
+class TestAcceleratorLinkToggle(OpenpilotTestCase):
   """The models panel's on / off control over the accelerator link.
 
   On is the only enable, and the control is hidden on a device it means nothing

@@ -8,6 +8,7 @@ from openpilot.selfdrive.selfdrived.selfdrived import SelfdriveD
 from openpilot.selfdrive.selfdrived.events import Events, ET
 from openpilot.sunnypilot.selfdrive.selfdrived.accelerator_events import AcceleratorEvents
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EVENTS_SP, EventsSP
+from openpilot.sunnypilot.selfdrive.selfdrived.events_base import Alert
 
 EventName = custom.OnroadEventSP.EventName
 
@@ -75,7 +76,9 @@ class TestBigModelAvailability(unittest.TestCase):
   def test_notification_has_no_control_effect(self):
     alerts = EVENTS_SP[EventName.bigModelAvailable]
     self.assertEqual(set(alerts), {ET.PERMANENT})
-    self.assertEqual(alerts[ET.PERMANENT].alert_text_2, 'Disengage to switch')
+    alert = alerts[ET.PERMANENT]
+    assert isinstance(alert, Alert)
+    self.assertEqual(alert.alert_text_2, 'Disengage to switch')
 
   def test_main_event_loop_checks_availability_and_preserves_ready(self):
     # Stop update_events at its normal initialization gate, after model events.
@@ -89,8 +92,8 @@ class TestBigModelAvailability(unittest.TestCase):
     sd.events_sp = EventsSP()
     sd.accelerator_events = AcceleratorEvents()
     sd.params = Mock()
-    sd.params.get_bool.return_value = False
-    sd.params.get.return_value = None
+    # selfdrived reads these two params on its params thread and caches them
+    sd.chestnut_loading, sd.chestnut_active = False, None
     sd.big_model_loading = sd.big_model_running = sd.big_model_active = sd.big_model_failed = False
     sd.big_model_ready_t = 0.
     sd.enabled = True
@@ -99,13 +102,13 @@ class TestBigModelAvailability(unittest.TestCase):
     sd.sm['modelDataV2SP'].acceleratorState = 'joining'
     sd.sm['modelDataV2SP'].bigModelAvailable = True
     sd.update_events(SimpleNamespace())
-    self.assertIn(EventName.bigModelAvailable, sd.events_sp.names)
+    assert EventName.bigModelAvailable in sd.events_sp.names
     self.assertNotIn(EventName.bigModelReady, sd.events_sp.names)
     sd.sm['modelDataV2SP'].acceleratorState = 'running'
     sd.sm['modelDataV2SP'].bigModelAvailable = False
     sd.sm['modelV2'].big = True
     sd.update_events(SimpleNamespace())
-    self.assertIn(EventName.bigModelReady, sd.events_sp.names)
+    assert EventName.bigModelReady in sd.events_sp.names
     self.assertNotIn(EventName.bigModelAvailable, sd.events_sp.names)
     sd.update_events(SimpleNamespace())
     self.assertNotIn(EventName.bigModelReady, sd.events_sp.names)
