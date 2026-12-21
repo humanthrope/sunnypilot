@@ -6,6 +6,7 @@ from openpilot.cereal import custom, messaging
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.selfdrive.selfdrived.events import Events, EventName
 from openpilot.selfdrive.selfdrived.selfdrived import SelfdriveD
+from openpilot.sunnypilot.selfdrive.selfdrived.accelerator_events import AcceleratorEvents
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 
 EventNameSP = custom.OnroadEventSP.EventName
@@ -23,6 +24,7 @@ class TestBigModelReady(unittest.TestCase):
     sd.sm.seen['modelV2'] = sd.sm.alive['modelV2'] = sd.sm.valid['modelV2'] = True
     sd.events = Events()
     sd.events_sp = EventsSP()
+    sd.accelerator_events = AcceleratorEvents()
     sd.params = Mock()
     # selfdrived reads these two params on its params thread and caches them
     sd.chestnut_loading, sd.chestnut_active = False, None
